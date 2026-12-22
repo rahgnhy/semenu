@@ -1,21 +1,22 @@
 # SE-MENU
 
 A compact liquid-glass utility console for Windows. Animated glass background,
-four workspaces, real measurements.
+five workspaces, real measurements.
 
-![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.5-a78bfa)
+![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.6-a78bfa)
 
 ---
 
 ## What it is
 
-SE-MENU is a small floating glass window with four workspaces:
+SE-MENU is a small floating glass window with five workspaces:
 
 | Tab | Contents |
 |---|---|
-| **Test** | Live ping monitor with graph and stats, download/upload throughput, DNS, traceroute, interfaces · CPU, RAM, app memory, disks, GPU, FPS, uptime · clock, stopwatch with laps, countdown · component playground · performance bench · developer console · utility tools |
 | **OpenCode Reset Tokens** | launches the OpenCode Infinite launcher and resets its token state |
-| **Il2CppDumper** | IL2CPP metadata decrypt and repair, Il2CppDumper run, dump index and search, naming analysis, run log |
+| **Il2CppDumper** | IL2CPP metadata decrypt and repair, Il2CppDumper run, generic decode for non-IL2CPP APKs, dump index and search, naming analysis, run log |
+| **Unobf** | deobfuscates and decompiles APK, DEX, JS, Lua, JSON, XML, ELF, .NET and scripts into separate readable files with a class/method explorer, chunked code viewer and literal search |
+| **Obf** | AST-level JavaScript obfuscation (light / medium / strong, sandbox-verified), Lua identifier renaming, and a self-decoding SMOB vault for every other file type |
 | **Settings** | Background animation picker with live previews, speed/intensity/blur/brightness/opacity/quality controls · UI scale, glass transparency and blur, accent colour, compact mode · updates and about |
 
 The animated background renders on its own canvas inside the window and sits
@@ -28,13 +29,14 @@ npm install
 npm start          # launch from source
 npm run selftest   # smoke checks + report
 npm run test:il2cpp -- --dump   # IL2CPP pipeline acceptance test
+npm run test:obf   # Unobf / Obf suite (real APKs when present, JS + Lua round trips)
 npm run dist       # build the installer and portable executable
 ```
 
 Pre-built binaries live in `dist/`:
 
-- `semenu-v1.0.5-Setup.exe` - NSIS installer
-- `semenu-v1.0.5.exe` - single-file portable build
+- `semenu-v1.0.6-Setup.exe` - NSIS installer
+- `semenu-v1.0.6.exe` - single-file portable build
 
 ## Background animations
 
@@ -91,6 +93,47 @@ For Unity games built with IL2CPP. Point it at an APK, or at an extracted
 - **Report** — `report.md` and `report.json` are a run log: what was read, what
   changed, what could not be recovered, what was not checked, and every output
   with its real size. `types.csv` carries one row per type with its role.
+- **Non-IL2CPP APKs** — when `libil2cpp.so` or `global-metadata.dat` is absent
+  the same button runs the generic decode pipeline and shows the readable files
+  in the same workspace, without changing the layout.
+
+## Unobf and Obf
+
+Both tabs write to a fresh folder under the system temp directory. Input files
+are never modified and decoded code is never executed.
+
+**Unobf** turns any supported input into separate readable files:
+
+- APK / XAPK / ZIP / JAR / DEX are unpacked recursively (nested payload
+  archives included). DEX classes become Java files and one full smali listing;
+  `AndroidManifest.xml` is decoded from binary AXML; `resources.arsc` is decoded
+  into a readable resource table with its global string pool.
+- JavaScript is pretty-printed, and deobfuscated when `_0x…` identifiers are
+  present (IIFE unwrap, constant folding in a bounded side-effect-free
+  interpreter, switch-state deflatten, dead-code and decoder removal, readable
+  renaming).
+- Lua is indented with constant `..` chains folded; JSON is pretty-printed;
+  ELF binaries get section and symbol listings; .NET assemblies get a type and
+  method listing; shell scripts and text stay verbatim.
+- Unknown binaries report printable strings where available; media/binary blobs
+  are listed as such. Every entry, source, class and method carries real counts,
+  and decoders that cannot read a section say so in the report.
+- The output section has Sources, Classes (expandable method lists that jump to
+  source lines), Entries and Hits (literal search across every decoded file)
+  tabs, a chunked line-numbered viewer with load-more, copy, open folder and
+  zip-all.
+
+**Obf** protects a file:
+
+- JavaScript: scope-aware renaming, encoded string array (rotated, XOR key for
+  strong), boolean and number encoding, opaque dead branches, and control-flow
+  flattening with a switch dispatcher in the strong profile. The original and
+  obfuscated programs run in a sandboxed interpreter; the run is marked verified
+  only when their output is identical.
+- Lua: identifier renaming with table fields preserved, plus a vault.
+- Every other kind: a SMOB vault envelope (`SMOB` magic, deflateRaw, per-run
+  keyed XOR, CRC32 and original-size header) with a self-decoding JS stub.
+- Outputs are previewed in-tab with copy, save-as and open-folder actions.
 
 ## Architecture
 
@@ -110,6 +153,22 @@ src/
     il2cpp-obfuscation.js 23 naming signals, role propagation, rename worklist
     il2cpp-report.js      run log, report.md/json, types.csv, rename map
     il2cpp-query.js       search, type detail, re-analysis of an output folder
+    obf/
+      index.js       Unobf / Obf orchestrator, source index, readers, search
+      zip.js         pure-Node ZIP reader
+      detect.js      magic/format detection and text-language scoring
+      elf.js         ELF header, sections and symbol listings
+      axml.js        binary AndroidManifest.xml decoder
+      arsc.js        Android resource table decoder (string pools + resources)
+      dex.js         DEX parser and Dalvik disassembler
+      dex-java.js    DEX to readable Java decompiler with method line index
+      dotnet.js      .NET metadata type/method lister
+      lua.js         Lua tokenizer, formatter and constant folder
+      js-core.js     bounded AST interpreter for folding and verification
+      js-scope.js    scope analysis and identifier renaming
+      js-deobf.js    JavaScript deobfuscation passes
+      js-obf.js      JavaScript obfuscation profiles
+      vault.js       SMOB vault encode/decode and decode stub
   preload/
     preload.js   the only bridge to the renderer (contextBridge, no nodeIntegration)
   renderer/
@@ -129,6 +188,8 @@ src/
       playground.js Component Playground
       utilities.js Utility Bench
       il2cpp-dumper.js IL2CPP workspace
+      unobf.js     Unobf workspace
+      obf.js       Obf workspace
       updater-ui.js update banner, modal and status blocks
       settings.js  Settings tab
       selftest.js  automated checks

@@ -24,6 +24,7 @@ const { decryptMetadata, isStockMetadata, IL2CPP_MAGIC } = require('./il2cpp-dec
 const { validateMetadata, repairMetadata } = require('./il2cpp-metadata');
 const { createQuery, summarise } = require('./il2cpp-query');
 const { analyse: analyseDump, writeReports } = require('./il2cpp-report');
+const obf = require('./obf');
 
 const DEV = process.argv.includes('--dev');
 const SELFTEST = process.argv.includes('--selftest');
@@ -546,6 +547,48 @@ function registerIpc() {
   };
   const il2cppQuery = createQuery({ cacheDir: il2cppCacheDir });
 
+  /* Non-IL2CPP APK fallback for the dumper: the same readable-output pipeline
+     the Unobf tab uses (DEX -> Java, payload JS/Lua/ELF/JSON/scripts, nested
+     archives), returned in the dumper's response shape so the tab can list and
+     open every generated file without changing its layout. */
+  function genericApkDump(apkPath, reason) {
+    let r;
+    try { r = obf.unobfuscate({ filePath: apkPath }); }
+    catch (e) { return { ok: false, error: 'generic dump failed: ' + e.message }; }
+    if (!r.ok) return { ok: false, error: r.error || 'generic dump produced no readable output' };
+    const files = r.sources.map(s => ({
+      name: s.rel,
+      path: path.join(r.outDir, ...s.rel.split('/')),
+      size: s.bytes,
+      lines: s.lines,
+      language: s.language,
+      note: s.note,
+    }));
+    return {
+      ok: true,
+      generic: true,
+      outDir: r.outDir,
+      extractDir: r.outDir,
+      engine: r.engine || null,
+      files,
+      sources: r.sources,
+      classes: r.classes,
+      genericSummary: r.metrics,
+      manifest: r.manifest || null,
+      detected: {
+        generic: true,
+        lib: 'not found',
+        metadata: 'not found',
+        arch: 'n/a',
+        encrypted: false,
+        engine: r.engine ? r.engine.name : 'Generic archive',
+        evidence: (r.engine && r.engine.evidence) || [],
+        reason,
+      },
+      log: `Not an IL2CPP build (${reason}). Generic decode via Unobf: ${r.metrics.readable} readable files, ${r.metrics.classes} classes, ${r.metrics.methods} methods; engine: ${(r.engine && r.engine.name) || 'unknown'}.`,
+    };
+  }
+
   handle('il2cpp:pickApk', async () => {
     const { dialog } = require('electron');
     const res = await dialog.showOpenDialog(win, {
@@ -584,11 +627,17 @@ function registerIpc() {
       metaPath = found.metaPath;
       arch = found.arch;
     } catch (e) {
+      // Not a readable APK payload set: try the generic decoder so any game
+      // type still produces files.
+      const g = genericApkDump(apkPath, e.message);
+      if (g.ok) return g;
       return { ok: false, error: e.message, outDir, extractDir };
     }
 
-    if (!libPath) return { ok: false, error: 'libil2cpp.so not found in APK (is this a Unity/IL2CPP game?)', outDir, extractDir };
-    if (!metaPath) return { ok: false, error: 'global-metadata.dat not found in APK', outDir, extractDir };
+    if (!libPath || !metaPath) {
+      const missing = !libPath ? 'libil2cpp.so' : 'global-metadata.dat';
+      return genericApkDump(apkPath, missing + ' not found in APK');
+    }
 
     // 2. decrypt if the file is not already stock metadata.
     // A stock file starts with 0xFAB11BAF. The GILLA protector replaces that with a
@@ -929,6 +978,137 @@ function registerIpc() {
     } catch (e) {
       return { ok: false, error: e.message };
     }
+  });
+
+  /* ------------------------------------------------------------ ipc: unobf */
+
+  handle('unobf:pick', async () => {
+    const { dialog } = require('electron');
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Select a file to unobfuscate',
+      filters: [
+        { name: 'Supported', extensions: ['apk', 'xapk', 'apks', 'zip', 'jar', 'dex', 'js', 'mjs', 'cjs', 'lua', 'json', 'xml', 'so', 'dll', 'exe', 'py', 'sh', 'txt'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+      properties: ['openFile'],
+    });
+    if (res.canceled || !res.filePaths || !res.filePaths.length) return { ok: false, canceled: true };
+    const p = res.filePaths[0];
+    return { ok: true, path: p, name: path.basename(p) };
+  });
+
+  handle('unobf:run', async (opts) => {
+    const filePath = opts && opts.filePath;
+    if (!filePath || !fs.existsSync(filePath)) return { ok: false, error: 'File not found' };
+    try {
+      const r = obf.unobfuscate({ filePath, options: (opts && opts.options) || {} });
+      return r;
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  });
+
+  handle('unobf:read', (opts) => {
+    const outDir = opts && opts.outDir;
+    const rel = opts && opts.rel;
+    if (!outDir || !rel) return { ok: false, error: 'missing outDir/rel' };
+    try { return obf.readLines(outDir, rel, opts || {}); }
+    catch (e) { return { ok: false, error: e.message }; }
+  });
+
+  handle('unobf:search', (opts) => {
+    const outDir = opts && opts.outDir;
+    if (!outDir || !fs.existsSync(outDir)) return { ok: false, error: 'output folder not found' };
+    try { return obf.searchOutputs(outDir, opts.query, opts || {}); }
+    catch (e) { return { ok: false, error: e.message, matched: false }; }
+  });
+
+  handle('unobf:openFolder', (opts) => {
+    const p = (opts && (opts.path || opts.outDir));
+    if (!p || !fs.existsSync(p)) return { ok: false, error: 'folder not found' };
+    try {
+      const { shell: sh } = require('electron');
+      return sh.openPath(p).then(err => (err ? { ok: false, error: err } : { ok: true }));
+    } catch (e) { return { ok: false, error: e.message }; }
+  });
+
+  handle('unobf:zipAll', (opts) => {
+    const outDir = opts && opts.outDir;
+    if (!outDir || !fs.existsSync(outDir)) return { ok: false, error: 'output folder not found' };
+    try {
+      const dest = path.join(app.getPath('downloads'), 'unobf-' + Date.now() + '.zip');
+      const ps = [
+        'try {',
+        `  Compress-Archive -Path '${outDir.replace(/'/g, "''")}\\*' -DestinationPath '${dest.replace(/'/g, "''")}' -Force`,
+        '  exit 0',
+        '} catch {',
+        '  Write-Error $_.Exception.Message; exit 1',
+        '}',
+      ].join('; ');
+      const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, encoding: 'utf8' });
+      if (r.status !== 0) return { ok: false, error: 'zip failed: ' + (r.stderr || r.stdout || 'unknown') };
+      return { ok: true, savedTo: dest };
+    } catch (e) { return { ok: false, error: e.message }; }
+  });
+
+  /* -------------------------------------------------------------- ipc: obf */
+
+  handle('obf:pick', async () => {
+    const { dialog } = require('electron');
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Select a file to obfuscate',
+      filters: [
+        { name: 'Supported', extensions: ['js', 'mjs', 'cjs', 'lua', 'json', 'xml', 'apk', 'zip', 'dex', 'so', 'dll', 'exe', 'py', 'sh', 'txt'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+      properties: ['openFile'],
+    });
+    if (res.canceled || !res.filePaths || !res.filePaths.length) return { ok: false, canceled: true };
+    const p = res.filePaths[0];
+    return { ok: true, path: p, name: path.basename(p) };
+  });
+
+  handle('obf:run', async (opts) => {
+    const filePath = opts && opts.filePath;
+    if (!filePath || !fs.existsSync(filePath)) return { ok: false, error: 'File not found' };
+    try { return obf.obfuscate({ filePath, profile: (opts && opts.profile) || 'medium' }); }
+    catch (e) { return { ok: false, error: e.message }; }
+  });
+
+  handle('obf:read', (opts) => {
+    const p = opts && (opts.path || opts.filePath);
+    if (!p) return { ok: false, error: 'missing path' };
+    try { return obf.readObfFile(p, opts || {}); }
+    catch (e) { return { ok: false, error: e.message }; }
+  });
+
+  handle('obf:openFolder', (opts) => {
+    const p = (opts && (opts.path || opts.outDir));
+    if (!p || !fs.existsSync(p)) return { ok: false, error: 'folder not found' };
+    try {
+      const { shell: sh } = require('electron');
+      return sh.openPath(p).then(err => (err ? { ok: false, error: err } : { ok: true }));
+    } catch (e) { return { ok: false, error: e.message }; }
+  });
+
+  handle('obf:saveAs', async (opts) => {
+    const p = opts && opts.path;
+    if (!p || !fs.existsSync(p)) return { ok: false, error: 'file not found' };
+    try {
+      const { dialog } = require('electron');
+      const name = opts.name || path.basename(p);
+      const ext = path.extname(name).replace(/^\./, '');
+      const res = await dialog.showSaveDialog(win, {
+        title: 'Save ' + name,
+        defaultPath: path.join(app.getPath('downloads'), name),
+        filters: ext
+          ? [{ name: ext.toUpperCase() + ' file', extensions: [ext] }, { name: 'All files', extensions: ['*'] }]
+          : [{ name: 'All files', extensions: ['*'] }],
+      });
+      if (res.canceled || !res.filePath) return { ok: false, canceled: true };
+      fs.copyFileSync(p, res.filePath);
+      return { ok: true, savedTo: res.filePath };
+    } catch (e) { return { ok: false, error: e.message }; }
   });
 
   handle('app:setStartup', enabled => {
@@ -1330,6 +1510,136 @@ async function bootstrap() {
       console.log('[wintest] after taskbar restore', JSON.stringify(read()));
       app.quit();
     }, 4000);
+  }
+
+  // Unobf UI smoke test (development): drives the real tab against a file and
+  // prints what rendered so the pipeline can be checked end to end in the app.
+  const uismokeArg = process.argv.find(a => a.startsWith('--uismoke='));
+  if (uismokeArg) {
+    const target = uismokeArg.slice('--uismoke='.length);
+    setTimeout(async () => {
+      const out = { ok: false };
+      try {
+        const js = (code) => win.webContents.executeJavaScript(code);
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        await js(`(() => { const b = document.getElementById('sp-launch-btn'); if (b) b.click(); return true; })()`);
+        await sleep(1400);
+        await js(`window.SEMENU.app.activateTab('unobf'); true;`);
+        await sleep(600);
+        await js(`(() => { const m = window.SEMENU.modules.unobf; m.accept(${JSON.stringify(target)}, ${JSON.stringify(path.basename(target))}); document.getElementById('unobf-run').click(); return true; })()`);
+        for (let i = 0; i < 240; i++) {
+          const st = await js(`document.getElementById('unobf-status').dataset.state`);
+          if (st === 'done' || st === 'error') break;
+          await sleep(250);
+        }
+        await sleep(500);
+        out.status = await js(`document.getElementById('unobf-status').textContent + ' | ' + document.getElementById('unobf-status-text').textContent`);
+        out.metrics = await js(`Array.from(document.querySelectorAll('#unobf-metrics .unobf-metric')).map(e => e.querySelector('.unobf-metric-label').textContent + '=' + e.querySelector('.unobf-metric-value').textContent)`);
+        out.flow = await js(`Array.from(document.querySelectorAll('#unobf-flow .unobf-flow-step')).map(e => e.dataset.state + ':' + e.querySelector('.unobf-flow-label').textContent + '=' + e.querySelector('.unobf-flow-value').textContent)`);
+        out.counts = await js(`['sources','classes','entries','hits'].map(k => k + '=' + document.getElementById('unobf-count-' + k).textContent)`);
+        out.viewer = await js(`(() => { const n = document.querySelector('#unobf-viewer .unobf-viewbar-name'); const rows = document.querySelectorAll('#unobf-viewer .unobf-vrow').length; const foot = document.querySelector('#unobf-vfoot'); return { name: n ? n.textContent : null, rows, foot: foot ? foot.textContent : null }; })()`);
+        out.engine = await js(`Array.from(document.querySelectorAll('#unobf-engine .unobf-detect-k')).map(e => e.textContent + '=' + e.nextElementSibling.textContent.slice(0, 90))`);
+        out.screenshot = await (async () => {
+          const img = await win.webContents.capturePage();
+          const dest = path.join(app.getPath('temp'), 'semenu-uismoke-unobf.png');
+          fs.writeFileSync(dest, img.toPNG());
+          return dest;
+        })();
+        // classes tab: expand first class and open its first method
+        out.classes = await js(`(() => { document.querySelector('.unobf-listtab[data-list="classes"]').click(); const heads = document.querySelectorAll('.unobf-class-head'); if (!heads.length) return { heads: 0 }; heads[0].click(); const methods = document.querySelectorAll('.unobf-method'); return { heads: heads.length, methods: methods.length, firstName: heads[0].querySelector('.unobf-item-title').textContent, firstMethod: methods[0] ? methods[0].querySelector('.unobf-method-sig').textContent : null }; })()`);
+        await sleep(700);
+        out.afterClass = await js(`(() => { const n = document.querySelector('#unobf-viewer .unobf-viewbar-name'); const rows = document.querySelectorAll('#unobf-viewer .unobf-vrow'); const first = rows[0] ? rows[0].querySelector('.unobf-vline').textContent : null; return { name: n ? n.textContent : null, rows: rows.length, first }; })()`);
+        // entries tab
+        out.entries = await js(`(() => { document.querySelector('.unobf-listtab[data-list="entries"]').click(); const items = Array.from(document.querySelectorAll('#unobf-list .unobf-item')); const statuses = {}; for (const it of items) { const b = it.querySelector('.unobf-item-sub'); const k = b ? b.textContent.split(' ')[0] : '?'; statuses[k] = (statuses[k] || 0) + 1; } return { count: items.length, statuses, samples: items.slice(0, 4).map(i => i.querySelector('.unobf-item-title').textContent) }; })()`);
+        // literal search
+        await js(`(() => { const s = document.getElementById('unobf-search-input'); s.value = 'gilla'; s.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+        await sleep(1200);
+        out.search = await js(`(() => ({ meta: document.getElementById('unobf-search-meta').textContent, hits: document.querySelectorAll('#unobf-list .unobf-item[data-line]').length, first: (document.querySelector('#unobf-list .unobf-item[data-line] .unobf-hit-preview') || {}).textContent || null }))()`);
+        // click first hit to prove viewer jump works
+        out.hitOpen = await js(`(() => { const h = document.querySelector('#unobf-list .unobf-item[data-line]'); if (!h) return null; h.click(); return h.dataset.rel + ':' + h.dataset.line; })()`);
+        await sleep(800);
+        out.afterHit = await js(`(() => { const n = document.querySelector('#unobf-viewer .unobf-viewbar-name'); const rows = document.querySelectorAll('#unobf-viewer .unobf-vrow'); const t = document.querySelector('#unobf-viewer .unobf-vrow.target'); return { name: n ? n.textContent : null, rows: rows.length, target: t ? t.dataset.n : null }; })()`);
+        out.outdir = await js(`document.getElementById('unobf-outdir').textContent`);
+        out.ok = await js(`document.getElementById('unobf-status').dataset.state === 'done'`);
+      } catch (e) {
+        out.error = e && e.stack ? e.stack.split('\n').slice(0, 4).join(' ') : String(e);
+      }
+      console.log('[uismoke] ' + JSON.stringify(out));
+      app.quit();
+    }, 3500);
+  }
+
+  // Obf UI smoke test (development): runs a small JS fixture through the tab.
+  const obfsmokeArg = process.argv.find(a => a.startsWith('--obfsmoke='));
+  if (obfsmokeArg) {
+    const target = obfsmokeArg.slice('--obfsmoke='.length);
+    setTimeout(async () => {
+      const out = { ok: false };
+      try {
+        const js = (code) => win.webContents.executeJavaScript(code);
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        await js(`(() => { const b = document.getElementById('sp-launch-btn'); if (b) b.click(); return true; })()`);
+        await sleep(1400);
+        await js(`window.SEMENU.app.activateTab('obf'); true;`);
+        await sleep(600);
+        await js(`(() => { window.SEMENU.modules.obf.accept(${JSON.stringify(target)}, ${JSON.stringify(path.basename(target))}); window.SEMENU.modules.obf.profile('strong'); document.getElementById('obf-run').click(); return true; })()`);
+        for (let i = 0; i < 120; i++) {
+          const st = await js(`document.getElementById('obf-status').dataset.state`);
+          if (st === 'done' || st === 'error') break;
+          await sleep(250);
+        }
+        await sleep(500);
+        out.status = await js(`document.getElementById('obf-status').textContent + ' | ' + document.getElementById('obf-status-text').textContent`);
+        out.metrics = await js(`Array.from(document.querySelectorAll('#obf-metrics .obf-metric')).map(e => e.querySelector('.obf-metric-label').textContent + '=' + e.querySelector('.obf-metric-value').textContent)`);
+        out.flow = await js(`Array.from(document.querySelectorAll('#obf-flow .obf-flow-step')).map(e => e.dataset.state + ':' + e.querySelector('.obf-flow-label').textContent + '=' + e.querySelector('.obf-flow-value').textContent)`);
+        out.outputs = await js(`Array.from(document.querySelectorAll('#obf-outlist .obf-outitem')).map(e => e.dataset.name)`);
+        out.viewer = await js(`(() => { const n = document.querySelector('#obf-viewer .obf-viewbar-name'); const rows = document.querySelectorAll('#obf-viewer .obf-vrow'); return { name: n ? n.textContent : null, rows: rows.length, foot: (document.querySelector('#obf-vfoot') || {}).textContent || null }; })()`);
+        const img = await win.webContents.capturePage();
+        out.screenshot = path.join(app.getPath('temp'), 'semenu-uismoke-obf.png');
+        fs.writeFileSync(out.screenshot, img.toPNG());
+        out.info = await js(`Array.from(document.querySelectorAll('#obf-info .obf-detect-k')).map(e => e.textContent + '=' + e.nextElementSibling.textContent)`);
+        out.ok = await js(`document.getElementById('obf-status').dataset.state === 'done'`);
+      } catch (e) {
+        out.error = e && e.stack ? e.stack.split('\n').slice(0, 4).join(' ') : String(e);
+      }
+      console.log('[obfsmoke] ' + JSON.stringify(out));
+      app.quit();
+    }, 3500);
+  }
+
+  // Dumper generic-path smoke test (development): proves the IL2CPP tab still
+  // displays a non-IL2CPP APK using the generic decode result.
+  const dumpsmokeArg = process.argv.find(a => a.startsWith('--dumpsmoke='));
+  if (dumpsmokeArg) {
+    const target = dumpsmokeArg.slice('--dumpsmoke='.length);
+    setTimeout(async () => {
+      const out = { ok: false };
+      try {
+        const js = (code) => win.webContents.executeJavaScript(code);
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        await js(`(() => { const b = document.getElementById('sp-launch-btn'); if (b) b.click(); return true; })()`);
+        await sleep(1400);
+        await js(`window.SEMENU.app.activateTab('il2cpp-dumper'); true;`);
+        await sleep(700);
+        out.run = await js(`(async () => { const res = await window.seMenu.il2cpp.dump({ apkPath: ${JSON.stringify(target)} }); if (res && res.ok) window.SEMENU.modules.il2cppDumper.open(res); return { ok: !!(res && res.ok), generic: !!(res && res.generic), error: res && res.error, files: res && res.files ? res.files.length : 0, engine: res && res.engine && res.engine.name, summary: res && res.genericSummary }; })()`);
+        await sleep(1200);
+        out.status = await js(`(() => { const s = document.getElementById('icd-status-text'); return s ? s.textContent : null; })()`);
+        out.flow = await js(`Array.from(document.querySelectorAll('#icd-flow .icd-flow-step')).map(e => e.dataset.state + ':' + e.querySelector('.icd-flow-label').textContent + '=' + e.querySelector('.icd-flow-value').textContent)`);
+        out.metrics = await js(`Array.from(document.querySelectorAll('#icd-metrics .icd-metric, #icd-metrics > *')).slice(0, 8).map(e => e.textContent.replace(/\\s+/g, ' ').trim().slice(0, 70))`);
+        out.detected = await js(`Array.from(document.querySelectorAll('#icd-info .icd-detect-k')).map(e => e.textContent + '=' + e.nextElementSibling.textContent.slice(0, 80))`);
+        out.files = await js(`Array.from(document.querySelectorAll('#icd-filelist .icd-fileitem')).slice(0, 6).map(e => e.dataset.name)`);
+        out.preview = await js(`(() => { const t = document.querySelector('#icd-preview textarea'); return t ? t.value.slice(0, 140) : (document.querySelector('#icd-preview') || {}).textContent; })()`);
+        out.analysis = await js(`(() => { const b = document.getElementById('icd-analysis'); return b ? b.textContent.replace(/\\s+/g, ' ').trim().slice(0, 240) : null; })()`);
+        const img = await win.webContents.capturePage();
+        out.screenshot = path.join(app.getPath('temp'), 'semenu-uismoke-dump.png');
+        fs.writeFileSync(out.screenshot, img.toPNG());
+        out.ok = !!(out.run && out.run.ok && out.run.generic);
+      } catch (e) {
+        out.error = e && e.stack ? e.stack.split('\n').slice(0, 4).join(' ') : String(e);
+      }
+      console.log('[dumpsmoke] ' + JSON.stringify(out));
+      app.quit();
+    }, 3500);
   }
 
   // Screenshot tour (development utility): captures the page in sections.

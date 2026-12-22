@@ -371,6 +371,25 @@
     const files = (res && res.files) || [];
     const repairs = (m.repairs || []).length;
 
+    if (res && res.generic) {
+      const gs = res.genericSummary || {};
+      const gsteps = [
+        { key: 'extract', label: 'Detect', state: 'ok', value: (res.engine && res.engine.name) || 'generic archive' },
+        { key: 'decrypt', label: 'IL2CPP', state: 'skip', value: 'not an IL2CPP build' },
+        { key: 'repair', label: 'Decode', state: 'ok', value: `${gs.readable ?? files.length} readable of ${gs.entries ?? files.length} entries` },
+        { key: 'dump', label: 'Dump', state: files.length ? 'ok' : 'warn', value: files.length ? `${files.length} file${files.length === 1 ? '' : 's'}` : 'no files' },
+        { key: 'analyse', label: 'Report', state: 'ok', value: `${gs.classes ?? 0} classes, ${gs.methods ?? 0} methods` },
+      ];
+      for (const step of gsteps) {
+        list.appendChild(h('li', { class: 'icd-flow-step', dataset: { state: step.state } },
+          h('span', { class: 'icd-flow-dot' }),
+          h('span', { class: 'icd-flow-label', text: step.label }),
+          h('span', { class: 'icd-flow-value', text: step.value }),
+        ));
+      }
+      return;
+    }
+
     const steps = res ? [
       {
         key: 'extract',
@@ -439,6 +458,22 @@
     const box = S.root ? $('#icd-metrics', S.root) : null;
     if (!box) return;
     box.innerHTML = '';
+    if (res && res.generic) {
+      const gs = res.genericSummary || {};
+      const eng = (res.engine && res.engine.name) || 'Generic archive';
+      box.appendChild(metricTile('Files', fmtInt((res.files || []).length), 'generated'));
+      box.appendChild(metricTile('Readable', fmtInt(gs.readable), 'decoded sources'));
+      box.appendChild(metricTile('Classes', fmtInt(gs.classes), 'DEX -> Java'));
+      box.appendChild(metricTile('Methods', fmtInt(gs.methods), 'decompiled'));
+      const engTile = metricTile('Engine', eng, `confidence ${res.engine && res.engine.confidence != null ? res.engine.confidence : '-'}`);
+      if (eng.length > 18) {
+        const v = engTile.querySelector('.icd-metric-value');
+        if (v) { v.classList.add('small'); v.title = eng; }
+      }
+      box.appendChild(engTile);
+      box.appendChild(metricTile('Errors', fmtInt(gs.errors), `${gs.warnings || 0} warning${(gs.warnings || 0) === 1 ? '' : 's'}`, (gs.errors || 0) ? 'err' : 'ok'));
+      return;
+    }
     const a = res && res.analysis;
     const d = a && a.dump;
     const m = (res && res.metaReport) || {};
@@ -505,15 +540,18 @@
     if (!res || res.ok === false || !res.outDir) return;
     S.result = res;
     const d = res.decrypt;
-    const extra = d && d.mode === 'container'
-      ? ` Decrypted container (seed ${d.headerSeed}, ${(d.counts && d.counts.typeDefinitions) || '?'} types).`
-      : (d && d.mode === 'xor' ? ' Decrypted with the supplied XOR key.' : '');
+    const extra = res.generic
+      ? ` Not IL2CPP - generic decode (${(res.engine && res.engine.name) || 'unknown engine'}).`
+      : (d && d.mode === 'container'
+        ? ` Decrypted container (seed ${d.headerSeed}, ${(d.counts && d.counts.typeDefinitions) || '?'} types).`
+        : (d && d.mode === 'xor' ? ' Decrypted with the supplied XOR key.' : ''));
     setState('done', `Done. ${(res.files || []).length} files generated.${extra}`);
     renderFlow(res);
     renderMetrics(res);
     renderDetected(res.detected || null);
     renderOutput(res.files || []);
-    renderAnalysis(res.analysis || null);
+    if (res.generic) renderGenericAnalysis(res);
+    else renderAnalysis(res.analysis || null);
 
     const outdir = $('#icd-outdir', S.root);
     if (outdir) outdir.textContent = res.outDir;
@@ -537,6 +575,21 @@
     info.innerHTML = '';
     if (!det) {
       info.appendChild(h('div', { class: 'icd-hint', text: 'No files detected.' }));
+      return;
+    }
+    if (det.generic) {
+      const rows = [
+        ['engine', det.engine || 'Generic archive'],
+        ['IL2CPP payloads', 'not found - generic decode used'],
+        ['reason', det.reason || 'no libil2cpp.so / global-metadata.dat'],
+        ['evidence', (det.evidence || []).join('; ') || 'none'],
+      ];
+      const grid = h('div', { class: 'icd-detect-grid' });
+      for (const [k, v] of rows) {
+        grid.appendChild(h('div', { class: 'icd-detect-k', text: k }));
+        grid.appendChild(h('div', { class: 'icd-detect-v', text: v }));
+      }
+      info.appendChild(grid);
       return;
     }
     const rows = [
@@ -1065,6 +1118,43 @@
     return body;
   }
 
+  function renderGenericAnalysis(res) {
+    const box = S.root ? $('#icd-analysis', S.root) : null;
+    const pill = S.root ? $('#icd-verdict', S.root) : null;
+    const rerun = S.root ? $('#icd-reanalyse', S.root) : null;
+    if (rerun) rerun.disabled = true;
+    if (pill) { pill.textContent = 'GENERIC'; pill.dataset.state = 'ok'; }
+    if (!box) return;
+    box.innerHTML = '';
+    const gs = res.genericSummary || {};
+    const eng = res.engine || {};
+    const ev = eng.evidence || [];
+    const verdict = (gs.errors || 0) ? 'warn' : 'pass';
+    const top = h('div', { class: `icd-verdict-box ${verdict}` },
+      h('div', { class: 'icd-verdict-k', text: 'VERDICT' }),
+      h('div', { class: 'icd-verdict-v', text: verdict === 'pass' ? 'READABLE' : 'PARTIAL' }),
+      h('div', { class: 'icd-verdict-s', text: `${gs.readable ?? 0} readable source(s)` }),
+    );
+    const reasons = h('div', { class: 'icd-reasons' });
+    reasons.appendChild(h('div', { class: 'icd-reason', text: `Not an IL2CPP APK: ${(res.detected && res.detected.reason) || 'no IL2CPP payloads'}. Decoded with the generic pipeline.` }));
+    for (const e of ev.slice(0, 5)) reasons.appendChild(h('div', { class: 'icd-reason muted', text: e }));
+    if (res.manifest && res.manifest.package) {
+      reasons.appendChild(h('div', { class: 'icd-reason muted', text: `Manifest: ${res.manifest.package} ${res.manifest.versionName || ''} (versionCode ${res.manifest.versionCode || '?'})` }));
+    }
+    box.appendChild(h('div', { class: 'icd-analysis-top' }, top, reasons));
+    box.appendChild(h('div', { class: 'icd-stack' },
+      h('div', { class: 'icd-inline-note ok', text: res.log || '' }),
+      kvGrid([
+        ['engine', eng.name || 'Generic archive'],
+        ['confidence', eng.confidence != null ? String(eng.confidence) : '-'],
+        ['entries inspected', fmtInt(gs.entries)],
+        ['classes / methods', `${fmtInt(gs.classes)} / ${fmtInt(gs.methods)}`],
+        ['errors / warnings', `${fmtInt(gs.errors)} / ${fmtInt(gs.warnings)}`],
+        ['output folder', res.outDir],
+      ]),
+    ));
+  }
+
   function renderAnalysis(a) {
     S.analysis = a || null;
     const box = S.root ? $('#icd-analysis', S.root) : null;
@@ -1462,6 +1552,7 @@
     .icd-metric-label { font-size: 0.55rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-3); }
     .icd-metric-value { font-family: var(--font-mono); font-size: 1.05rem; font-weight: 600; letter-spacing: -0.02em; margin-top: 3px; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
     .icd-metric-sub { font-size: 0.6rem; color: var(--text-3); margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .icd-metric-value.small { font-size: 0.72rem; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
     .icd-metric[data-tone="ok"] .icd-metric-value { color: #a7e0c0; }
     .icd-metric[data-tone="warn"] .icd-metric-value { color: #ecd9ae; }
     .icd-metric[data-tone="err"] .icd-metric-value { color: #efc8c8; }

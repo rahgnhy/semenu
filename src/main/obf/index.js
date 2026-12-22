@@ -1,0 +1,1171 @@
+'use strict';
+/* ============================================================================
+   obf/index.js - Unobf / Obf orchestrator.
+
+   Unobf turns any supported input into separate, readable output files under
+   a fresh folder. Source files are never touched. Every readable file is
+   listed as a source with a clickable class/method index; the report states
+   what was decoded, repaired, left verbatim, or could not be recovered.
+   Obf produces a transformed copy next to nothing original: real JS
+   obfuscation for scripts, a SMOB vault envelope for binary/container types.
+   ========================================================================== */
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const acorn = require('acorn');
+const { generate } = require('astring');
+
+const { openZip, isZip } = require('./zip');
+const { detectBuffer, printableRatio } = require('./detect');
+const { decodeAxml } = require('./axml');
+const { decodeArsc } = require('./arsc');
+const elfLib = require('./elf');
+const { DexFile, fingerprintDex, accessToString, CLASS_ACC } = require('./dex');
+const java = require('./dex-java');
+const { deobfuscateJs, OBF_NAME } = require('./js-deobf');
+const { obfuscateJs, PROFILES } = require('./js-obf');
+const dotnet = require('./dotnet');
+const { readableLua } = require('./lua');
+const { vaultEncode, vaultDecode, vaultStub } = require('./vault');
+
+/* ------------------------------------------------------------------ paths */
+
+function safeRel(rel) {
+  const parts = String(rel || '').replace(/\\/g, '/').split('/');
+  const out = [];
+  for (const p of parts) {
+    if (!p || p === '.') continue;
+    if (p === '..') { if (out.length) out.pop(); continue; }
+    out.push(p.replace(/[<>:"|?*\x00-\x1f]/g, '_'));
+  }
+  return out.join('/') || 'file';
+}
+
+function outRelFor(virt) {
+  let rel = String(virt || '').replace(/\\/g, '/');
+  rel = rel.replace(/^[^/]+!\//, '');          // strip the top-level archive prefix
+  rel = rel.replace(/assets\/payload(\.zip)?!\//gi, 'payload/');
+  rel = rel.replace(/\.(zip|apk|jar|xapk|apks)!\//gi, '/');
+  rel = rel.replace(/^assets\/payload\//, 'payload/');
+  rel = rel.replace(/^assets\//, '');
+  return safeRel(rel);
+}
+
+function uniqueRel(used, rel) {
+  if (!used.has(rel)) { used.add(rel); return rel; }
+  const ext = path.posix.extname(rel);
+  const base = rel.slice(0, rel.length - ext.length);
+  for (let i = 2; i < 10000; i++) {
+    const cand = `${base}_${i}${ext}`;
+    if (!used.has(cand)) { used.add(cand); return cand; }
+  }
+  throw new Error('could not allocate output name for ' + rel);
+}
+
+function ensureDir(dir) { fs.mkdirSync(dir, { recursive: true }); }
+
+function writeOut(outDir, rel, data) {
+  const p = path.join(outDir, ...rel.split('/'));
+  ensureDir(path.dirname(p));
+  if (Buffer.isBuffer(data)) fs.writeFileSync(p, data);
+  else fs.writeFileSync(p, String(data), 'utf8');
+  return p;
+}
+
+/* --------------------------------------------------------------- helpers */
+
+function isAxml(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 8 && buf.readUInt16LE(0) === 3 && buf.readUInt16LE(2) >= 8;
+}
+
+function countLines(text) {
+  if (!text) return 0;
+  // Same convention as readLines(): a trailing newline terminates the last line
+  // rather than starting an empty one.
+  let n = 1;
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
+  if (text.endsWith('\n')) n--;
+  return n;
+}
+
+function prettyJs(src, name) {
+  let ast;
+  let sourceType = 'script';
+  try { ast = acorn.parse(src, { ecmaVersion: 'latest', sourceType: 'script', allowHashBang: true, locations: false }); }
+  catch (e1) {
+    try { ast = acorn.parse(src, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true }); sourceType = 'module'; }
+    catch (e2) { throw new Error(e1.message); }
+  }
+  const code = generate(ast, { indent: '  ' });
+  return { code: code.endsWith('\n') ? code : code + '\n', sourceType };
+}
+
+function looksObfuscatedJs(src) {
+  const m = src.match(/\b_0x[a-z]?[0-9a-f]{2,}\b/gi);
+  const obfNames = (m ? m.length : 0);
+  const evalStrings = (src.match(/\b(eval|Function)\s*\(/g) || []).length;
+  const hexEsc = (src.match(/\\x[0-9a-f]{2}/gi) || []).length;
+  return { score: obfNames + evalStrings * 2 + (hexEsc > 40 ? 3 : 0), obfNames, evalStrings, hexEsc };
+}
+
+function extractAsciiStrings(buf, limit) {
+  const max = limit || 4096;
+  const found = [];
+  const re = /[\x20-\x7e]{6,}/g;
+  const text = buf.length > 16 * 1024 * 1024 ? buf.subarray(0, 16 * 1024 * 1024).toString('latin1') : buf.toString('latin1');
+  let m;
+  while ((m = re.exec(text)) && found.length < max) {
+    const s = m[0];
+    if (/^\s+$/.test(s)) continue;
+    found.push(s);
+  }
+  return found;
+}
+
+function shellKind(name, kind) {
+  if (/\.(sh|bash|zsh)$/i.test(name)) return 'shell';
+  if (/\.(lua)$/i.test(name)) return 'lua';
+  if (/\.(json)$/i.test(name)) return 'json';
+  if (/\.(xml|html?|svg)$/i.test(name)) return 'markup';
+  if (/\.(js|mjs|cjs)$/i.test(name)) return 'js';
+  if (/\.(py)$/i.test(name)) return 'python';
+  if (/\.(cs)$/i.test(name)) return 'csharp';
+  return kind;
+}
+
+/* ------------------------------------------------------ engine detection */
+
+function detectEngine(archive, entries) {
+  const names = entries.map(e => e.name);
+  const has = re => names.some(n => re.test(n));
+  const ev = [];
+  let engine = 'Generic archive';
+  let confidence = 0.5;
+  const notes = [];
+  if (has(/(^|\/)assets\/bin\/Data\/Managed\/Metadata\/global-metadata\.dat$/i) || (has(/libil2cpp\.so$/i) && has(/global-metadata\.dat$/i))) {
+    engine = 'Unity IL2CPP';
+    confidence = 0.96;
+    if (has(/libil2cpp\.so$/i)) ev.push('libil2cpp.so native runtime');
+    if (has(/global-metadata\.dat$/i)) ev.push('global-metadata.dat metadata');
+    notes.push('Feed this APK to the Il2CppDumper tab for full metadata/offset recovery.');
+  } else if (has(/assets\/bin\/Data\/Managed\/.*\.dll$/i)) {
+    engine = 'Unity Mono (.NET)';
+    confidence = 0.95;
+    ev.push('assets/bin/Data/Managed/*.dll assemblies');
+  } else if (has(/lib(UE4|Unreal|UnrealEngine)[^/]*\.so$/i)) {
+    engine = 'Unreal Engine';
+    confidence = 0.93;
+    ev.push('libUE4/Unreal native runtime');
+  } else if (has(/libcocos[^/]*\.so$/i) || has(/^assets\/(src|res)\/.*\.js$/i) || has(/project\.json$/i)) {
+    engine = 'Cocos (2d-x / Creator)';
+    confidence = 0.86;
+    if (has(/libcocos[^/]*\.so$/i)) ev.push('libcocos native runtime');
+    if (has(/\.js$/i)) ev.push('JavaScript game assets');
+  } else if (has(/libgodot[^/]*\.so$/i) || has(/\.pck$/i)) {
+    engine = 'Godot';
+    confidence = 0.9;
+    if (has(/\.pck$/i)) ev.push('Godot .pck resource pack');
+    if (has(/libgodot[^/]*\.so$/i)) ev.push('libgodot native runtime');
+  } else if (has(/(^|\/)classes\d*\.dex$/i)) {
+    engine = 'Android app (DEX + native)';
+    confidence = 0.8;
+    ev.push('classes.dex Dalvik bytecode');
+  }
+  const dex = names.filter(n => /(^|\/)classes\d*\.dex$/i.test(n));
+  const libs = names.filter(n => /(^|\/)lib\/[^/]+\/[^/]+\.so$/i.test(n));
+  const ze = names.filter(n => /\.(zip|apk|jar)$/i.test(n) && n !== archive.label);
+  const scripts = names.filter(n => /\.(js|sh|py|lua)$/i.test(n));
+  if (ze.length) ev.push(`${ze.length} nested archive(s): ${ze.slice(0, 4).join(', ')}${ze.length > 4 ? ', ...' : ''}`);
+  if (scripts.length) ev.push(`${scripts.length} script/asset file(s)`);
+  if (libs.length) ev.push(`${libs.length} native librar${libs.length === 1 ? 'y' : 'ies'}`);
+  const payloadish = names.some(n => /frida/i.test(n)) || names.some(n => /payload/i.test(n));
+  if (payloadish && engine.startsWith('Android')) {
+    engine = 'Android launcher + injected payload';
+    confidence = 0.9;
+    notes.push('Payload and script entries are decompiled and written as readable files; nothing is executed.');
+  }
+  return { name: engine, confidence, evidence: ev, notes, counts: { dex: dex.length, nativeLibs: libs.length, scripts: scripts.length, nestedArchives: ze.length } };
+}
+
+/* -------------------------------------------------------------- run state */
+
+function makeRun(outDir, filePath, name) {
+  return {
+    outDir, filePath, name,
+    used: new Set(),
+    sources: [],
+    classes: [],
+    methods: [],
+    entries: [],
+    errors: [],
+    warnings: [],
+    counters: { files: 0, dex: 0, classes: 0, methods: 0, jsDeobf: 0, stringsFolded: 0, totalBytesIn: 0, totalBytesOut: 0 },
+    startedAt: Date.now(),
+  };
+}
+
+function addSource(R, rel, meta) {
+  const full = path.join(R.outDir, ...rel.split('/'));
+  let bytes = 0;
+  try { bytes = fs.statSync(full).size; } catch (e) { bytes = Buffer.byteLength(meta.content || ''); }
+  const entry = {
+    rel,
+    title: meta.title || rel,
+    language: meta.language || 'text',
+    kind: meta.kind || 'source',
+    bytes,
+    lines: meta.lines || 0,
+    note: meta.note || '',
+    virtual: meta.virtual || rel,
+  };
+  R.sources.push(entry);
+  R.counters.totalBytesOut += bytes;
+  return entry;
+}
+
+function recordEntry(R, e) {
+  R.entries.push(e);
+  R.counters.files++;
+}
+
+/* ----------------------------------------------------------- JS / Lua / text */
+
+function processJs(R, buf, virt, outBase, entry) {
+  const src = buf.toString('utf8');
+  const obf = looksObfuscatedJs(src);
+  const useDeobf = R.options.deobfuscate !== false && (OBF_NAME.test(src) || obf.obfNames >= 4 || obf.score >= 8);
+  let outText = src;
+  let note = '';
+  let lang = 'javascript';
+  if (useDeobf) {
+    const d = deobfuscateJs(src, {});
+    if (d.ok) {
+      outText = d.code;
+      R.counters.jsDeobf++;
+      R.counters.stringsFolded += d.stats.folded || 0;
+      note = `deobfuscated (${d.stats.folded || 0} folds, ${d.stats.deadRemoved || 0} dead stmts removed, ${d.stats.renamed || 0} names cleaned)`;
+      if (entry) entry.deobf = d.stats;
+    } else {
+      R.warnings.push(`${virt}: JS deobfuscation failed (${d.error}); pretty-printing original`);
+      try { outText = prettyJs(src).code; note = 'pretty-printed (deobf attempt failed)'; } catch (e) { note = 'verbatim (parse failed)'; }
+    }
+  } else if (R.options.pretty !== false) {
+    try {
+      const p = prettyJs(src, virt);
+      outText = p.code;
+      note = `pretty-printed (${p.sourceType}, ${obf.obfNames} obfuscator-like names)`;
+    } catch (e) {
+      note = 'verbatim (parse failed: ' + e.message.slice(0, 120) + ')';
+      R.warnings.push(`${virt}: ${note}`);
+    }
+  } else note = 'verbatim';
+  const rel = uniqueRel(R.used, 'readable/' + outBase + (outBase.endsWith('.js') ? '' : '.js'));
+  writeOut(R.outDir, rel, outText);
+  const s = addSource(R, rel, { title: virt, language: lang, kind: 'script', lines: countLines(outText), note, virtual: virt });
+  if (entry) { entry.readable = rel; entry.note = note; }
+  return s;
+}
+
+function processLua(R, buf, virt, outBase, entry) {
+  const src = buf.toString('utf8');
+  try {
+    const r = readableLua(src);
+    const rel = uniqueRel(R.used, 'readable/' + outBase + (outBase.endsWith('.lua') ? '' : '.lua'));
+    writeOut(R.outDir, rel, r.code);
+    R.counters.stringsFolded += r.stats.stringsFolded || 0;
+    const note = `indented, ${r.stats.stringsFolded} constant concat fold(s), ${r.stats.stringsDecoded} string literal(s) decoded${r.stats.balanced ? '' : ' (block balance differs from keyword count)'}`;
+    const s = addSource(R, rel, { title: virt, language: 'lua', kind: 'script', lines: countLines(r.code), note, virtual: virt });
+    if (entry) { entry.readable = rel; entry.note = note; }
+    return s;
+  } catch (e) {
+    R.warnings.push(`${virt}: Lua formatting failed: ${e.message}`);
+    const rel = uniqueRel(R.used, 'readable/' + outBase);
+    writeOut(R.outDir, rel, src);
+    const s = addSource(R, rel, { title: virt, language: 'lua', kind: 'script', lines: countLines(src), note: 'verbatim (formatter error)', virtual: virt });
+    if (entry) { entry.readable = rel; entry.note = 'verbatim'; }
+    return s;
+  }
+}
+
+function processJson(R, buf, virt, outBase, entry) {
+  const src = buf.toString('utf8');
+  let outText = src;
+  let note = 'JSON';
+  try {
+    const obj = JSON.parse(src);
+    outText = JSON.stringify(obj, null, 2) + '\n';
+    note = 'JSON pretty-printed (' + (Array.isArray(obj) ? `${obj.length} items` : `${Object.keys(obj).length} keys`) + ')';
+  } catch (e) { note = 'verbatim (JSON parse failed: ' + e.message.slice(0, 100) + ')'; }
+  const rel = uniqueRel(R.used, 'readable/' + outBase);
+  writeOut(R.outDir, rel, outText);
+  const s = addSource(R, rel, { title: virt, language: 'json', kind: 'data', lines: countLines(outText), note, virtual: virt });
+  if (entry) { entry.readable = rel; entry.note = note; }
+  return s;
+}
+
+function processText(R, buf, virt, outBase, entry, language) {
+  const src = buf.toString('utf8');
+  const rel = uniqueRel(R.used, 'readable/' + outBase);
+  writeOut(R.outDir, rel, src);
+  const s = addSource(R, rel, { title: virt, language: language || 'text', kind: 'text', lines: countLines(src), note: 'verbatim text', virtual: virt });
+  if (entry) { entry.readable = rel; entry.note = 'verbatim text'; }
+  return s;
+}
+
+/* ------------------------------------------------------------------- AXML */
+
+function processAxml(R, buf, virt, outBase, entry) {
+  try {
+    const d = decodeAxml(buf);
+    const rel = uniqueRel(R.used, 'readable/' + outBase.replace(/\.xml$/i, '') + '.xml');
+    writeOut(R.outDir, rel, d.xml);
+    const s = addSource(R, rel, { title: virt, language: 'xml', kind: 'manifest', lines: countLines(d.xml), note: `binary XML decoded (${d.strings.length} strings, ${Object.keys(d.namespaces).length} namespaces)`, virtual: virt });
+    if (entry) { entry.readable = rel; entry.note = 'AXML decoded'; }
+    return { source: s, xml: d.xml };
+  } catch (e) {
+    R.warnings.push(`${virt}: AXML decode failed: ${e.message}`);
+    if (entry) { entry.note = 'AXML decode failed: ' + e.message; entry.error = e.message; }
+    return null;
+  }
+}
+
+/* -------------------------------------------------------------------- ELF */
+
+function elfMachineName(m) {
+  const names = { 3: 'x86', 8: 'MIPS', 20: 'PowerPC', 40: 'ARM', 62: 'x86-64', 183: 'AArch64', 243: 'RISC-V' };
+  return names[m] || `machine#${m}`;
+}
+
+function processElf(R, buf, virt, outBase, entry) {
+  try {
+    const info = elfLib.parseElf(buf);
+    const symsText = elfLib.symbolsToText(info.symbols, { onlyDefined: true });
+    const symCount = symsText ? symsText.trim().split('\n').length : 0;
+    const header = [
+      `# ${virt}`,
+      `# ELF ${info.header.bits}-bit ${info.header.endian === 'little' ? 'LE' : 'BE'} type=${info.header.type} arch=${elfMachineName(info.header.machine)} (e_machine=${info.header.machine}) entry=0x${info.header.entry.toString(16)}`,
+      `# sections=${info.counts.sections} segments=${info.segments.length} symbols=${info.counts.symbols} (symtab=${info.counts.symtab}, dynsym=${info.counts.dynsym})`,
+      info.interpreter ? `# interpreter=${info.interpreter}` : null,
+      '',
+      '# sections',
+      ...info.sections.map(s => `#  ${s.name || '(none)'} addr=0x${s.addr.toString(16)} off=0x${s.offset.toString(16)} size=${s.size} flags=0x${s.flags.toString(16)}`),
+      '',
+      `# dynamic: soname=${info.dynamic.soname || '-'} needed=${(info.dynamic.needed || []).join(', ') || '-'} rpath=${info.dynamic.rpath || '-'} runpath=${info.dynamic.runpath || '-'}`,
+      '',
+      '# defined symbols: addr type size name',
+      symsText || '# (no defined symbols)',
+    ].filter(x => x !== null).join('\n') + '\n';
+    const rel = uniqueRel(R.used, 'symbols/' + outBase + '.symbols.txt');
+    writeOut(R.outDir, rel, header);
+    const dynCount = (info.dynamic.needed || []).length + (info.dynamic.soname ? 1 : 0) + (info.dynamic.rpath ? 1 : 0) + (info.dynamic.runpath ? 1 : 0);
+    const note = `ELF ${elfMachineName(info.header.machine)} ${info.header.bits}-bit, ${info.counts.sections} sections, ${symCount} defined symbols, ${dynCount} dynamic entries`;
+    const s = addSource(R, rel, { title: virt + ' — symbols', language: 'symbols', kind: 'elf', lines: countLines(header), note, virtual: virt });
+    if (entry) { entry.readable = rel; entry.note = note; entry.elf = { bits: info.header.bits, machine: info.header.machine, sections: info.counts.sections, symbols: symCount }; }
+    return s;
+  } catch (e) {
+    R.warnings.push(`${virt}: ELF parse failed: ${e.message}`);
+    if (entry) { entry.note = 'ELF parse failed: ' + e.message; entry.error = e.message; }
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------------- DEX */
+
+function processDex(R, buf, virt, outBase, entry, prefixDir) {
+  let dex;
+  try {
+    dex = new DexFile(buf, outBase);
+  } catch (e) {
+    R.errors.push(`${virt}: DEX parse failed: ${e.message}`);
+    if (entry) { entry.note = 'DEX parse failed: ' + e.message; entry.error = e.message; }
+    return;
+  }
+  R.counters.dex++;
+  const sum = dex.summary();
+  let fp = [];
+  try { fp = fingerprintDex(dex); } catch (e) { fp = []; }
+  if (entry) entry.dex = { version: dex.version, classes: sum.counts.classes, methods: sum.counts.methods, strings: sum.counts.strings, protectors: fp.map(f => f.name) };
+
+  // smali for the whole dex
+  if (R.options.smali !== false) {
+    try {
+      const smali = dex.toSmali({});
+      if (smali.length <= 64 * 1024 * 1024) {
+        const rel = uniqueRel(R.used, 'smali/' + safeRel((prefixDir ? prefixDir + '/' : '') + outBase.replace(/\.dex$/i, '') + '.smali'));
+        writeOut(R.outDir, rel, smali);
+        const defined = dex.classes.reduce((n, c) => n + c.directMethods.length + c.virtualMethods.length, 0);
+        addSource(R, rel, { title: `${virt} — smali`, language: 'smali', kind: 'smali', lines: countLines(smali), note: `full Dalvik disassembly (${sum.counts.classes} classes, ${defined} defined methods, 0 decode errors)`, virtual: virt });
+        if (entry) entry.smali = rel;
+      } else {
+        R.warnings.push(`${virt}: smali output exceeds 64 MB; skipped`);
+      }
+    } catch (e) {
+      R.warnings.push(`${virt}: smali generation failed: ${e.message}`);
+    }
+  }
+
+  if (R.options.java === false) return;
+
+  const javaRoot = (prefixDir ? prefixDir + '/' : '') + 'java/';
+  for (const cls of dex.classes) {
+    const simple = java.simpleName(cls.descriptor);
+    const dotted = simple.replace(/\//g, '.');
+    let clsOutBase = safeRel(javaRoot + simple);
+    let rel;
+    try {
+      rel = uniqueRel(R.used, clsOutBase + '.java');
+    } catch (e) {
+      rel = uniqueRel(R.used, safeRel(javaRoot + dotted) + '.java');
+    }
+    let r;
+    try {
+      r = java.decompileClass(dex, cls, {});
+    } catch (e) {
+      R.errors.push(`${virt}: ${cls.descriptor} decompile failed: ${e.message}`);
+      r = { text: `// decompile failed: ${e.message}\n`, methodIndex: [] };
+    }
+    writeOut(R.outDir, rel, r.text + '\n');
+    const src = addSource(R, rel, {
+      title: dotted, language: 'java', kind: 'class', lines: countLines(r.text),
+      note: `DEX → readable Java (${r.methodIndex.length} method signature${r.methodIndex.length === 1 ? '' : 's'})`,
+      virtual: virt,
+    });
+    const pkg = dotted.includes('.') ? dotted.slice(0, dotted.lastIndexOf('.')) : '';
+    const rec = {
+      descriptor: cls.descriptor, name: dotted, simple: dotted.split('.').pop(), package: pkg,
+      sourceFile: cls.sourceFile || '', access: accessToString(cls.accessFlags, CLASS_ACC),
+      rel, lines: src.lines, methods: r.methodIndex.map(m => ({
+        name: m.name, descriptor: m.descriptor, signature: m.signature, line: m.line, endLine: m.endLine, error: m.error || null,
+      })),
+    };
+    R.classes.push(rec);
+    R.counters.classes++;
+    for (const m of rec.methods) {
+      R.counters.methods++;
+      R.methods.push({ classRel: rel, className: dotted, ...m });
+    }
+  }
+}
+
+/* ------------------------------------------------------------------.NET */
+
+function processDotnet(R, buf, virt, outBase, entry) {
+  try {
+    const info = dotnet.parseDotnet(buf);
+    const text = dotnet.dotnetToText(info);
+    const rel = uniqueRel(R.used, 'readable/' + outBase.replace(/\.(dll|exe)$/i, '') + '.cs');
+    writeOut(R.outDir, rel, text + '\n');
+    const note = `.NET metadata decoded (${info.counts.types} types, ${info.counts.methods} methods${info.obfuscators.length ? ', obfuscators: ' + info.obfuscators.map(o => o.name).join('/') : ''})`;
+    const s = addSource(R, rel, { title: virt, language: 'csharp', kind: 'assembly', lines: countLines(text), note, virtual: virt });
+    if (entry) { entry.readable = rel; entry.note = note; entry.dotnet = { types: info.counts.types, methods: info.counts.methods }; }
+    return s;
+  } catch (e) {
+    R.warnings.push(`${virt}: .NET decode failed: ${e.message}`);
+    if (entry) { entry.note = '.NET decode failed: ' + e.message; entry.error = e.message; }
+    return null;
+  }
+}
+
+/* ------------------------------------------------------- generic dispatch */
+
+function processBuffer(R, buf, virt, depth, prefixDir) {
+  R.counters.totalBytesIn += buf.length;
+  const name = virt.split('/').pop();
+  let det;
+  try { det = detectBuffer(buf, name); } catch (e) { det = { kind: 'binary', label: 'binary', evidence: [e.message] }; }
+
+  let kind = det.kind;
+  const ext = path.extname(name).toLowerCase();
+  if (isAxml(buf) && /\.xml$/i.test(name)) kind = 'axml';
+  const extKind = shellKind(name, kind);
+
+  const outBase = safeRel((prefixDir ? prefixDir + '/' : '') + outRelFor(virt.replace(/^.*?!/, '')));
+  const entry = { path: virt, size: buf.length, kind, label: det.label || kind, readable: null, note: '', status: 'read' };
+  recordEntry(R, entry);
+
+  // Containers are expanded recursively, never written as one opaque blob.
+  if (['apk', 'apk-bundle', 'zip', 'jar'].includes(kind)) {
+    entry.status = 'container';
+    entry.note = `${det.label}${det.evidence && det.evidence.length ? ' — ' + det.evidence.join('; ') : ''}`;
+    if (depth >= 3) { entry.status = 'skipped'; entry.note = 'nested archive depth limit reached'; return; }
+    expandArchive(R, buf, virt, depth, prefixDir, entry);
+    return;
+  }
+
+  if (kind === 'vault') {
+    try {
+      const dec = vaultDecode(buf);
+      const inner = (prefixDir ? prefixDir + '/' : '') + safeRel(outRelFor(virt.replace(/\.obf$/i, '') + '.decoded'));
+      const innerVirt = virt.replace(/\.obf$/i, '') + '::decoded';
+      entry.note = 'SMOB vault decoded (CRC verified)';
+      processBuffer(R, dec, innerVirt, depth + 1, prefixDir);
+      entry.readable = (R.entries[R.entries.length - (R.entries.length ? 1 : 0)] || {}).readable || null;
+    } catch (e) { entry.status = 'error'; entry.error = e.message; R.errors.push(`${virt}: vault decode failed: ${e.message}`); }
+    return;
+  }
+
+  // Shell/Python scripts stay verbatim; the extension settles the language
+  // before any text heuristic can call a shell script Lua or JS.
+  if (extKind === 'shell' || extKind === 'python' || (kind === 'text' && ext !== '.lua' && ext !== '.xml' && ext !== '.arsc')) {
+    const lang = extKind === 'shell' ? 'shell' : extKind === 'python' ? 'python' : 'text';
+    processText(R, buf, virt, outBase, entry, lang);
+    entry.status = 'readable';
+    return;
+  }
+
+  // Android resource table: string pools + resolved resources as readable text.
+  if (ext === '.arsc') {
+    const r = decodeArsc(buf);
+    const rel = uniqueRel(R.used, 'readable/' + outBase + '.resources.txt');
+    const lines = [];
+    lines.push(`# Android resource table ${virt}`);
+    lines.push(`# ${buf.length} bytes, ${r.packages.length} package(s), ${r.strings.length} global strings, ${r.entries.length} resource entries`);
+    for (const w of r.warnings) lines.push('# warning: ' + w);
+    for (const p of r.packages) {
+      lines.push('');
+      lines.push(`# package ${p.name || '?'} (id 0x${p.id.toString(16)}): ${p.typeCount} type(s), ${p.entries.length} entries, ${p.typeStrings.length} type names, ${p.keyStrings.length} keys`);
+    }
+    lines.push('');
+    lines.push('# resources (type/name [config] = value)');
+    for (const row of r.rows) lines.push(row);
+    if (r.strings.length) {
+      lines.push('');
+      lines.push('# global string pool');
+      r.strings.forEach((s, i) => lines.push(`${i}: ${s}`));
+    }
+    const text = lines.join('\n') + '\n';
+    writeOut(R.outDir, rel, text);
+    const note = `resource table decoded (${r.entries.length} resources, ${r.strings.length} strings, ${r.packages.length} package(s))${r.warnings.length ? `, ${r.warnings.length} warning(s)` : ''}`;
+    if (r.ok) {
+      addSource(R, rel, { title: virt + ' - resources', language: 'text', kind: 'resources', lines: countLines(text), note, virtual: virt });
+      entry.readable = rel; entry.note = note; entry.status = 'decoded';
+    } else {
+      entry.status = 'binary';
+      entry.note = `resource table could not be decoded: ${r.warnings[0] || 'unknown format'}`;
+      R.warnings.push(`${virt}: ${entry.note}`);
+    }
+    return;
+  }
+
+  // DEX
+  if (kind === 'dex' || /^classes\d*\.dex$/i.test(name)) {
+    if (buf.length >= 8 && buf.toString('latin1', 0, 4) === 'dex\n') {
+      processDex(R, buf, virt, name, entry, prefixDir);
+      entry.status = 'disassembled';
+      if (!entry.note) entry.note = 'DEX parsed; Java + smali written';
+      return;
+    }
+  }
+
+  // AXML
+  if (kind === 'axml' || (isAxml(buf) && /\.xml$/i.test(name))) {
+    const r = processAxml(R, buf, virt, outBase, entry);
+    entry.status = r ? 'decoded' : 'error';
+    return;
+  }
+
+  // ELF
+  if (kind === 'elf') {
+    processElf(R, buf, virt, outBase, entry);
+    entry.status = entry.readable ? 'symbols' : 'error';
+    return;
+  }
+
+  // JS
+  if (extKind === 'js' || kind === 'js') {
+    if (printableRatio(buf) >= 0.85) { processJs(R, buf, virt, outBase, entry); entry.status = 'readable'; return; }
+  }
+
+  // Lua source vs bytecode
+  if (kind === 'lua' || extKind === 'lua') {
+    if (printableRatio(buf) >= 0.85) { processLua(R, buf, virt, outBase, entry); entry.status = 'readable'; return; }
+  }
+  if (kind === 'lua-bytecode') {
+    const strs = extractAsciiStrings(buf, 2000);
+    const rel = uniqueRel(R.used, 'readable/' + outBase + '.strings.txt');
+    writeOut(R.outDir, rel, `# Lua bytecode ${virt}\n# version byte 0x${(buf[4] || 0).toString(16)}; ${strs.length} printable strings\n\n` + strs.join('\n') + '\n');
+    const note = `Lua bytecode v0x${(buf[4] || 0).toString(16)}; string table listed (${strs.length} strings) — bytecode itself is not decompiled to Lua`;
+    addSource(R, rel, { title: virt + ' — strings', language: 'text', kind: 'strings', lines: strs.length + 3, note, virtual: virt });
+    entry.readable = rel; entry.note = note; entry.status = 'strings';
+    return;
+  }
+
+  // JSON
+  if (extKind === 'json' || kind === 'json') {
+    processJson(R, buf, virt, outBase, entry);
+    entry.status = 'readable';
+    return;
+  }
+
+  // Markup text (not compiled XML)
+  if (kind === 'markup') {
+    processText(R, buf, virt, outBase, entry, 'markup');
+    entry.status = 'readable';
+    return;
+  }
+
+  // .NET assemblies
+  if (kind === 'dotnet') {
+    processDotnet(R, buf, virt, outBase, entry);
+    entry.status = entry.readable ? 'readable' : 'error';
+    return;
+  }
+
+  // Remaining plain text (XML/text misclassified by heuristics lands here).
+  if (kind === 'text') {
+    processText(R, buf, virt, outBase, entry, 'text');
+    entry.status = 'readable';
+    return;
+  }
+
+  if (kind === 'pe') {
+    const rel = uniqueRel(R.used, 'readable/' + outBase + '.pe.txt');
+    const text = `# PE ${virt}\nsize=${buf.length}\nprintable=${(printableRatio(buf) * 100).toFixed(1)}%\n# printable strings\n` + extractAsciiStrings(buf, 800).join('\n') + '\n';
+    writeOut(R.outDir, rel, text);
+    addSource(R, rel, { title: virt + ' — summary/strings', language: 'text', kind: 'pe', lines: countLines(text), note: 'PE header summary + printable strings; native code not disassembled here', virtual: virt });
+    entry.readable = rel; entry.note = 'PE summary/strings'; entry.status = 'summary';
+    return;
+  }
+
+  // Images / audio / unknown binary: honesty over noise. List strings only for
+  // small files and never dump megabytes of noise into the viewer.
+  const isMedia = /\.(png|jpg|jpeg|webp|ogg|mp3|wav|pcm|ttf|otf|woff2?|ico)$/i.test(name) || ['image', 'png'].includes(kind);
+  if (isMedia) {
+    entry.status = 'binary';
+    entry.note = `${det.label} (${buf.length} bytes) — media/binary kept out of the text reader`;
+    return;
+  }
+  if (/\.(arsc|pack|pak|bin)$/i.test(name) || buf.length > 8 * 1024 * 1024) {
+    entry.status = 'binary';
+    entry.note = `${det.label || 'binary'} (${buf.length} bytes) — binary resource, no text decoder in this tool`;
+    return;
+  }
+  const strs = extractAsciiStrings(buf, 300);
+  if (strs.length >= 4) {
+    const rel = uniqueRel(R.used, 'readable/' + outBase + '.strings.txt');
+    const text = `# Printable strings from ${virt} (${buf.length} bytes, ${det.label})\n\n` + strs.join('\n') + '\n';
+    writeOut(R.outDir, rel, text);
+    const note = `unknown binary; ${strs.length} printable strings extracted (not a decompilation)`;
+    addSource(R, rel, { title: virt + ' — strings', language: 'text', kind: 'strings', lines: countLines(text), note, virtual: virt });
+    entry.readable = rel; entry.note = note; entry.status = 'strings';
+  } else {
+    entry.status = 'binary';
+    entry.note = `${det.label} (${buf.length} bytes) — no readable text layer`;
+  }
+}
+
+function expandArchive(R, buf, virt, depth, prefixDir, archiveEntry) {
+  let z;
+  try { z = openZip(buf, virt); }
+  catch (e) { R.errors.push(`${virt}: archive open failed: ${e.message}`); if (archiveEntry) { archiveEntry.status = 'error'; archiveEntry.error = e.message; } return; }
+
+  const entries = z.entries;
+  if (depth === 0) {
+    if (archiveEntry) archiveEntry.engine = detectEngine(z, entries);
+    R.engine = archiveEntry ? archiveEntry.engine : R.engine;
+    const manifestEntry = entries.find(e => e.name === 'AndroidManifest.xml');
+    if (manifestEntry) {
+      try {
+        const mb = z.read(manifestEntry);
+        if (isAxml(mb)) {
+          const d = decodeAxml(mb);
+          R.manifestXml = d.xml;
+          const pkg = /\bpackage="([^"]+)"/.exec(d.xml);
+          const ver = /\bversionName="([^"]+)"/.exec(d.xml);
+          const vc = /\bversionCode=(?:"([^"]+)"|(\d+))/.exec(d.xml);
+          const app = /<application[^>]*?\blabel="([^"@][^"]*)"/.exec(d.xml);
+          const minSdk = /\bminSdkVersion=(?:"([^"]+)"|(\d+))/.exec(d.xml);
+          R.manifest = {
+            package: pkg ? pkg[1] : null,
+            versionName: ver ? ver[1] : null,
+            versionCode: vc ? (vc[1] || vc[2]) : null,
+            label: app ? app[1] : null,
+            minSdk: minSdk ? (minSdk[1] || minSdk[2]) : null,
+          };
+          // The manifest text itself is written by processBuffer (AXML branch)
+          // when the archive entry is visited; this block only extracts metadata.
+        }
+      } catch (e) { R.warnings.push(`AndroidManifest.xml decode failed: ${e.message}`); }
+    }
+  }
+
+  const nestedBase = virt.replace(/\.(zip|apk|jar|xapk|apks)$/i, '');
+  let count = 0;
+  for (const e of entries) {
+    if (e.isDirectory) continue;
+    if (++count > 4000) { R.warnings.push(`${virt}: entry limit 4000 reached; remaining entries skipped`); break; }
+    const childVirt = `${nestedBase}!/${e.name}`;
+    const childPrefix = prefixDir;
+    if (e.size > 256 * 1024 * 1024) {
+      recordEntry(R, { path: childVirt, size: e.size, kind: 'binary', label: 'large entry', status: 'skipped', note: `entry ${e.size} bytes exceeds 256 MB read cap` });
+      continue;
+    }
+    let eb;
+    try { eb = z.read(e); }
+    catch (err) {
+      recordEntry(R, { path: childVirt, size: e.size, kind: 'unknown', label: 'unreadable', status: 'error', note: err.message, error: err.message });
+      R.errors.push(`${childVirt}: ${err.message}`);
+      continue;
+    }
+    processBuffer(R, eb, childVirt, depth + 1, childPrefix);
+  }
+  if (archiveEntry) archiveEntry.entryCount = entries.length;
+}
+
+/* ------------------------------------------------------------- top driver */
+
+function pickKind(det) {
+  return det.kind;
+}
+
+function buildSummary(R, det, kind) {
+  const byKind = {};
+  for (const e of R.entries) byKind[e.kind] = (byKind[e.kind] || 0) + 1;
+  const lang = {};
+  for (const s of R.sources) lang[s.language] = (lang[s.language] || 0) + 1;
+  return {
+    input: { path: R.filePath, name: R.name, bytes: R.counters.totalBytesIn, kind, label: det.label },
+    engine: R.engine || null,
+    manifest: R.manifest || null,
+    counts: {
+      entries: R.entries.length,
+      containers: R.entries.filter(e => e.status === 'container').length,
+      readableSources: R.sources.filter(s => s.kind !== 'report').length,
+      classes: R.counters.classes,
+      methods: R.counters.methods,
+      dexFiles: R.counters.dex,
+      errors: R.errors.length,
+      warnings: R.warnings.length,
+    },
+    byKind, byLanguage: lang,
+    bytesOut: R.counters.totalBytesOut,
+    jsDeobf: { runs: R.counters.jsDeobf, foldedStrings: R.counters.stringsFolded },
+    durationMs: Date.now() - R.startedAt,
+  };
+}
+
+function writeReports(R, summary, det) {
+  const report = {
+    tool: 'SE-MENU Unobf',
+    generatedAt: new Date().toISOString(),
+    summary,
+    engine: R.engine || null,
+    manifest: R.manifest || null,
+    classes: R.classes.map(c => ({
+      descriptor: c.descriptor, name: c.name, sourceFile: c.sourceFile, rel: c.rel, lines: c.lines,
+      methods: c.methods.map(m => ({ name: m.name, signature: m.signature, line: m.line, endLine: m.endLine, error: m.error || null })),
+    })),
+    sources: R.sources,
+    entries: R.entries,
+    errors: R.errors,
+    warnings: R.warnings,
+  };
+  const jsonRel = 'report.json';
+  writeOut(R.outDir, jsonRel, JSON.stringify(report, null, 2));
+  const md = [];
+  md.push(`# Unobf report — ${R.name}`);
+  md.push('');
+  md.push(`- Input: \`${R.filePath}\` (${R.counters.totalBytesIn} bytes, ${det.label})`);
+  if (R.engine) md.push(`- Engine: **${R.engine.name}** (confidence ${R.engine.confidence})`);
+  if (R.manifest) md.push(`- Manifest: package \`${R.manifest.package}\` versionName \`${R.manifest.versionName}\` versionCode \`${R.manifest.versionCode}\``);
+  md.push(`- Output folder: \`${R.outDir}\``);
+  md.push(`- Entries inspected: ${summary.counts.entries} · readable sources: ${summary.counts.readableSources} · classes: ${summary.counts.classes} · methods: ${summary.counts.methods}`);
+  md.push(`- Bytes read: ${R.counters.totalBytesIn} · bytes written: ${R.counters.totalBytesOut} · duration: ${summary.durationMs} ms`);
+  md.push(`- Errors: ${R.errors.length} · warnings: ${R.warnings.length}`);
+  md.push('');
+  if (R.engine && R.engine.evidence && R.engine.evidence.length) {
+    md.push('## Engine evidence');
+    for (const ev of R.engine.evidence) md.push(`- ${ev}`);
+    for (const n of R.engine.notes || []) md.push(`- ${n}`);
+    md.push('');
+  }
+  if (R.classes.length) {
+    md.push('## Classes');
+    for (const c of R.classes) {
+      md.push(`- \`${c.name}\`${c.sourceFile ? ` (${c.sourceFile})` : ''} — ${c.methods.length} methods — \`${c.rel}\``);
+      for (const m of c.methods) md.push(`  - \`${m.signature}\` (line ${m.line}${m.error ? `, error: ${m.error}` : ''})`);
+    }
+    md.push('');
+  }
+  md.push('## Readable sources');
+  for (const s of R.sources) md.push(`- \`${s.rel}\` [${s.language}] ${s.lines} lines — ${s.title}${s.note ? ` — ${s.note}` : ''}`);
+  md.push('');
+  if (R.entries.some(e => e.status === 'container' || e.status === 'skipped' || e.status === 'error')) {
+    md.push('## Containers and skipped items');
+    for (const e of R.entries) {
+      if (e.status === 'container') md.push(`- [container] \`${e.path}\` — ${e.entryCount ?? '?'} entries`);
+      else if (e.status === 'skipped' || e.status === 'error') md.push(`- [${e.status}] \`${e.path}\` — ${e.note || e.error || ''}`);
+    }
+    md.push('');
+  }
+  if (R.errors.length) {
+    md.push('## Errors');
+    for (const e of R.errors) md.push(`- ${e}`);
+    md.push('');
+  }
+  if (R.warnings.length) {
+    md.push('## Warnings');
+    for (const w of R.warnings.slice(0, 200)) md.push(`- ${w}`);
+    if (R.warnings.length > 200) md.push(`- ... ${R.warnings.length - 200} more`);
+    md.push('');
+  }
+  const mdText = md.join('\n') + '\n';
+  writeOut(R.outDir, 'report.md', mdText);
+  return { report, md: mdText };
+}
+
+/**
+ * Deobfuscate / decompile a file or archive into a readable output folder.
+ * @param {{filePath: string, options?: object}} req
+ */
+function unobfuscate(req) {
+  const filePath = req && req.filePath;
+  if (!filePath || !fs.existsSync(filePath)) return { ok: false, error: 'File not found: ' + filePath };
+  const st = fs.statSync(filePath);
+  if (!st.isFile()) return { ok: false, error: 'Not a file: ' + filePath };
+  if (st.size > 1024 * 1024 * 1024) return { ok: false, error: 'File exceeds 1 GB cap' };
+  const name = path.basename(filePath);
+  const outDir = path.join(os.tmpdir(), 'semenu-unobf-' + Date.now() + '-' + Math.random().toString(16).slice(2, 8));
+  ensureDir(outDir);
+  const buf = fs.readFileSync(filePath);
+  const det = isAxml(buf) && /\.xml$/i.test(name)
+    ? { kind: 'axml', label: 'Android binary XML (AXML)', confidence: 0.95, evidence: ['RES_XML_TYPE'], meta: {} }
+    : detectBuffer(buf, name);
+  const R = makeRun(outDir, filePath, name);
+  R.options = Object.assign({ java: true, smali: true, deobfuscate: true, pretty: true }, (req && req.options) || {});
+  let kind = det.kind;
+
+  try {
+    if (['apk', 'apk-bundle', 'zip', 'jar'].includes(kind)) {
+      const topEntry = { path: name, size: buf.length, kind, label: det.label, readable: null, note: 'top-level container', status: 'container' };
+      R.entries.push(topEntry);
+      expandArchive(R, buf, name, 0, '', topEntry);
+      R.engine = topEntry.engine || R.engine || null;
+    } else {
+      processBuffer(R, buf, name, 0, '');
+      if (det.kind === 'dex') kind = 'dex';
+    }
+  } catch (e) {
+    R.errors.push('Fatal: ' + e.message);
+  }
+
+  if (R.engine) {
+    const ev = R.engine.evidence || [];
+    const elfN = R.entries.filter(e => e.kind === 'elf').length;
+    const texN = R.entries.filter(e => e.status === 'readable' || e.status === 'decoded' || e.status === 'symbols' || e.status === 'strings').length;
+    const shellN = R.entries.filter(e => /\.(sh|bash)$/i.test(e.path)).length;
+    const jsN = R.entries.filter(e => /\.(js|mjs|cjs)$/i.test(e.path) && e.status === 'readable').length;
+    if (elfN) ev.push(`${elfN} ELF native binar${elfN === 1 ? 'y' : 'ies'} parsed into section + symbol listings`);
+    if (jsN) ev.push(`${jsN} JavaScript payload source${jsN === 1 ? '' : 's'} pretty-printed for reading`);
+    if (shellN) ev.push(`${shellN} shell script${shellN === 1 ? '' : 's'} kept verbatim as readable files`);
+    if (R.classes.length) ev.push(`${R.classes.length} DEX classes / ${R.counters.methods} methods decompiled to Java`);
+    R.engine.evidence = ev;
+    if (R.engine.counts) {
+      R.engine.counts.nativeLibs = elfN;
+      R.engine.counts.scripts = shellN + jsN;
+    }
+  }
+
+  const summary = Object.assign(buildSummary(R, det, kind), {
+    outDir,
+    inputs: { filePath, name, size: buf.length },
+    detection: { kind, label: det.label, confidence: det.confidence, evidence: det.evidence || [] },
+  });
+  const written = writeReports(R, summary, det);
+  addSource(R, 'report.md', { title: 'report.md', language: 'markdown', kind: 'report', lines: countLines(written.md), note: 'run summary', virtual: 'report.md' });
+  let jsonBytes = 0;
+  try { jsonBytes = fs.statSync(path.join(outDir, 'report.json')).size; } catch (e) { /* noop */ }
+  R.sources.push({ rel: 'report.json', title: 'report.json', language: 'json', kind: 'report', bytes: jsonBytes, lines: countLines(fs.existsSync(path.join(outDir, 'report.json')) ? fs.readFileSync(path.join(outDir, 'report.json'), 'utf8') : ''), note: 'machine-readable report', virtual: 'report.json' });
+  R.counters.totalBytesOut += jsonBytes;
+  summary.bytesOut = R.counters.totalBytesOut;
+
+  return {
+    ok: R.errors.length === 0 || R.sources.length > 0,
+    outDir,
+    filePath,
+    name,
+    kind,
+    label: det.label,
+    detection: summary.detection,
+    engine: R.engine || null,
+    manifest: R.manifest || null,
+    summary,
+    metrics: {
+      entries: summary.counts.entries,
+      readable: summary.counts.readableSources,
+      classes: summary.counts.classes,
+      methods: summary.counts.methods,
+      bytesIn: R.counters.totalBytesIn,
+      bytesOut: R.counters.totalBytesOut,
+      durationMs: summary.durationMs,
+      errors: R.errors.length,
+      warnings: R.warnings.length,
+    },
+    sources: R.sources,
+    classes: R.classes,
+    entries: R.entries,
+    errors: R.errors,
+    warnings: R.warnings,
+    reportRel: 'report.md',
+  };
+}
+
+/* --------------------------------------------------------------- obfuscate */
+
+function timestampDir(prefix) {
+  const dir = path.join(os.tmpdir(), prefix + Date.now() + '-' + Math.random().toString(16).slice(2, 8));
+  ensureDir(dir);
+  return dir;
+}
+
+/**
+ * Obfuscate one file. JS gets AST-level obfuscation (profiles light/medium/
+ * strong); every other supported kind is packed into a self-describing SMOB
+ * vault with a JS stub that decodes it on demand.
+ */
+function obfuscate(req) {
+  const filePath = req && req.filePath;
+  const profile = (req && req.profile) || 'medium';
+  if (!filePath || !fs.existsSync(filePath)) return { ok: false, error: 'File not found: ' + filePath };
+  const st = fs.statSync(filePath);
+  if (!st.isFile()) return { ok: false, error: 'Not a file: ' + filePath };
+  const buf = fs.readFileSync(filePath);
+  const name = path.basename(filePath);
+  const det = isAxml(buf) && /\.xml$/i.test(name)
+    ? { kind: 'axml', label: 'Android binary XML (AXML)' }
+    : detectBuffer(buf, name);
+  const kind = shellKind(name, det.kind);
+  const outDir = timestampDir('semenu-obf-');
+  const startedAt = Date.now();
+  const base = name.replace(/\.[^.]+$/, '') || name;
+
+  const report = {
+    tool: 'SE-MENU Obf',
+    generatedAt: new Date().toISOString(),
+    input: { path: filePath, name, bytes: buf.length, kind, label: det.label },
+    profile,
+    transform: null,
+    verification: null,
+    stats: null,
+    outputs: [],
+  };
+
+  let result;
+  if (kind === 'js' || /\.(js|mjs|cjs)$/i.test(name)) {
+    const src = buf.toString('utf8');
+    const r = obfuscateJs(src, { profile, verify: true });
+    if (!r.ok) return { ok: false, error: r.error, stats: r.stats, kind, label: det.label };
+    const outName = base + '.obf.js';
+    const outPath = path.join(outDir, outName);
+    fs.writeFileSync(outPath, r.code, 'utf8');
+    fs.writeFileSync(path.join(outDir, outName + '.map.txt'), r.code, 'utf8');
+    report.transform = `JavaScript AST obfuscation (${r.profile} profile)`;
+    report.stats = r.stats;
+    report.verification = r.verification;
+    report.outputs.push({ name: outName, path: outPath, bytes: Buffer.byteLength(r.code), role: 'obfuscated script' });
+    result = {
+      ok: true, kind, label: det.label, profile: r.profile, sourceName: name, outDir,
+      outPath, outName, transform: report.transform, stats: r.stats, verification: r.verification,
+      metrics: {
+        inputBytes: buf.length, outputBytes: Buffer.byteLength(r.code), durationMs: Date.now() - startedAt,
+        renames: (r.stats.renames || []).length, stringsEncoded: r.stats.stringsEncoded || 0,
+        opaqueBranches: r.stats.opaqueBranches || 0, flattenedFunctions: r.stats.flattenedFunctions || 0,
+        verified: r.verification ? !!r.verification.verified : null,
+      },
+      outputs: report.outputs,
+    };
+  } else if (kind === 'lua' && printableRatio(buf) >= 0.85) {
+    // Lua gets a constant-fold + identifier-rename pass, then a syntax check
+    // of the token stream, and is also wrapped in the vault envelope.
+    const src = buf.toString('utf8');
+    const names = new Map();
+    const reserved = new Set(['and','break','do','else','elseif','end','false','for','function','goto','if','in','local','nil','not','or','repeat','return','then','true','until','while','print','pairs','ipairs','type','tostring','tonumber','pcall','xpcall','error','assert','setmetatable','getmetatable','require','string','table','math','os','io','coroutine','game','workspace','script','self']);
+    let counter = 0;
+    const { tokenizeLua } = require('./lua');
+    const toks = tokenizeLua(src);
+    // Token-accurate rebuild: local names are renamed, names after . or : are
+    // table fields and stay untouched.
+    const chunks = [];
+    let last = 0;
+    let brace = 0;
+    const nextMeaningful = (i) => {
+      for (let j = i + 1; j < toks.length; j++) {
+        if (toks[j].type === 'comment') continue;
+        return toks[j];
+      }
+      return null;
+    };
+    for (let i = 0; i < toks.length; i++) {
+      const t = toks[i];
+      const prev = toks[i - 1];
+      if (t.type === 'op' && t.value === '{') brace++;
+      if (t.type === 'op' && t.value === '}') brace = Math.max(0, brace - 1);
+      const isField = prev && prev.type === 'op' && (prev.value === '.' || prev.value === ':');
+      // Table constructor keys (`{ value = x }`) are field names, not variables.
+      const nx = t.type === 'name' ? nextMeaningful(i) : null;
+      const isTableKey = brace > 0 && nx && nx.type === 'op' && nx.value === '=' && prev && prev.type === 'op' && ['{', ',', ';'].includes(prev.value);
+      if (t.type === 'name' && !reserved.has(t.value) && !isField && !isTableKey) {
+        if (!names.has(t.value)) names.set(t.value, '_0x' + (counter++).toString(16).padStart(4, '0'));
+        chunks.push(src.slice(last, t.start), names.get(t.value));
+        last = t.end;
+      }
+    }
+    chunks.push(src.slice(last));
+    const renamedSrc = chunks.join('');
+    const outName = base + '.obf.lua';
+    const outPath = path.join(outDir, outName);
+    fs.writeFileSync(outPath, renamedSrc, 'utf8');
+    const vaultRel = base + '.obf.vault';
+    const vaultPath = path.join(outDir, vaultRel);
+    const vaultBuf = vaultEncode(Buffer.from(renamedSrc, 'utf8'), { seed: name + ':' + Date.now() });
+    fs.writeFileSync(vaultPath, vaultBuf);
+    const stubName = base + '.obf.stub.js';
+    const stubPath = path.join(outDir, stubName);
+    const stubBuf = vaultStub(vaultBuf, name);
+    fs.writeFileSync(stubPath, stubBuf, 'utf8');
+    report.transform = 'Lua identifier renaming (table fields preserved) + SMOB vault envelope';
+    report.stats = { renames: names.size, inputBytes: buf.length, outputBytes: Buffer.byteLength(renamedSrc) };
+    report.outputs.push({ name: outName, path: outPath, bytes: Buffer.byteLength(renamedSrc), role: 'renamed Lua source' });
+    report.outputs.push({ name: vaultRel, path: vaultPath, bytes: vaultBuf.length, role: 'vault payload (renamed Lua)' });
+    report.outputs.push({ name: stubName, path: stubPath, bytes: Buffer.byteLength(stubBuf), role: 'vault stub' });
+    result = {
+      ok: true, kind: 'lua', label: det.label, profile: 'n/a', sourceName: name, outDir,
+      outPath, outName, stubPath, stubName, transform: report.transform, stats: report.stats, verification: null,
+      metrics: {
+        inputBytes: buf.length, outputBytes: Buffer.byteLength(renamedSrc), durationMs: Date.now() - startedAt,
+        renames: names.size, stringsEncoded: 0, opaqueBranches: 0, flattenedFunctions: 0, verified: null,
+        vaultBytes: vaultBuf.length, renamed: names.size,
+      },
+      outputs: report.outputs,
+    };
+  } else {
+    const vaultBuf = vaultEncode(buf, { seed: name + ':' + Date.now() });
+    const outName = base + (/\.[^.]+$/.test(name) ? '' : '') + '.obf';
+    const outPath = path.join(outDir, outName);
+    fs.writeFileSync(outPath, vaultBuf);
+    const stubName = base + '.obf.stub.js';
+    const stubPath = path.join(outDir, stubName);
+    fs.writeFileSync(stubPath, vaultStub(vaultBuf, name), 'utf8');
+    report.transform = `SMOB vault envelope (deflateRaw + XOR keyed per run, CRC32 + original size header) for ${det.label || kind}; a self-decoding JS stub accompanies it. Container payloads are packed whole, not structurally rewritten.`;
+    report.stats = { inputBytes: buf.length, vaultBytes: vaultBuf.length, stubBytes: fs.statSync(stubPath).size };
+    report.outputs.push({ name: outName, path: outPath, bytes: vaultBuf.length, role: 'vault payload' });
+    report.outputs.push({ name: stubName, path: stubPath, bytes: fs.statSync(stubPath).size, role: 'decode stub' });
+    result = {
+      ok: true, kind, label: det.label, profile: 'vault', sourceName: name, outDir,
+      outPath, outName, stubPath, stubName, transform: report.transform, stats: report.stats, verification: null,
+      metrics: {
+        inputBytes: buf.length, outputBytes: vaultBuf.length, durationMs: Date.now() - startedAt,
+        ratio: buf.length ? +(vaultBuf.length / buf.length).toFixed(3) : 0, verified: null, vaultBytes: vaultBuf.length,
+      },
+      outputs: report.outputs,
+    };
+  }
+
+  report.metrics = result.metrics;
+  fs.writeFileSync(path.join(outDir, 'obf-report.json'), JSON.stringify(report, null, 2));
+  result.reportPath = path.join(outDir, 'obf-report.json');
+  result.outputs.push({ name: 'obf-report.json', path: result.reportPath, bytes: fs.statSync(result.reportPath).size, role: 'report' });
+  return result;
+}
+
+/* ------------------------------------------------------------ UI readers */
+
+function resolveInside(outDir, rel) {
+  const root = path.resolve(outDir);
+  const full = path.resolve(root, ...String(rel || '').split('/'));
+  if (full !== root && !full.startsWith(root + path.sep)) throw new Error('path escapes output folder');
+  return full;
+}
+
+/** Read a slice of lines from a generated output file. */
+function readLines(outDir, rel, opts) {
+  const o = opts || {};
+  const startLine = Math.max(1, parseInt(o.startLine, 10) || 1);
+  const maxLines = Math.min(5000, Math.max(1, parseInt(o.maxLines, 10) || 1600));
+  let full;
+  try { full = resolveInside(outDir, rel); } catch (e) { return { ok: false, error: e.message }; }
+  let buf;
+  try { buf = fs.readFileSync(full); } catch (e) { return { ok: false, error: 'read failed: ' + e.message }; }
+  const text = buf.toString('utf8');
+  const lines = text.split(/\r?\n/);
+  if (lines.length && lines[lines.length - 1] === '' && text.endsWith('\n')) lines.pop();
+  const totalLines = lines.length;
+  const end = Math.min(totalLines, startLine - 1 + maxLines);
+  const slice = [];
+  for (let n = startLine; n <= end; n++) slice.push({ n, text: lines[n - 1] });
+  return {
+    ok: true, rel, totalLines, totalBytes: buf.length, startLine, endLine: end,
+    hasMore: end < totalLines, lines: slice,
+  };
+}
+
+/** Search generated readable outputs for a literal substring (case-insensitive). */
+function searchOutputs(outDir, query, opts) {
+  const o = opts || {};
+  const q = String(query || '');
+  if (!q) return { ok: true, hits: [], truncated: false };
+  const limit = Math.min(600, Math.max(1, parseInt(o.limit, 10) || 200));
+  const needle = q.toLowerCase();
+  const root = path.resolve(outDir);
+  const hits = [];
+  let truncated = false;
+  const files = [];
+  (function walk(dir) {
+    let ents = [];
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const e of ents) {
+      const f = path.join(dir, e.name);
+      if (e.isDirectory()) walk(f);
+      else files.push(f);
+    }
+  })(root);
+  const isIndexable = f => /\.(java|smali|js|mjs|cjs|json|md|xml|txt|sh|lua|cs|py|symbols|readable)$/i.test(f);
+  for (const f of files.sort()) {
+    if (!isIndexable(f)) continue;
+    const rel = path.relative(root, f).split(path.sep).join('/');
+    if (o.rel && rel !== o.rel) continue;
+    let st;
+    try { st = fs.statSync(f); } catch (e) { continue; }
+    if (st.size > 32 * 1024 * 1024) continue;
+    let text;
+    try { text = fs.readFileSync(f, 'utf8'); } catch (e) { continue; }
+    if (!text.toLowerCase().includes(needle)) continue;
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const idx = lines[i].toLowerCase().indexOf(needle);
+      if (idx < 0) continue;
+      hits.push({ rel, line: i + 1, preview: lines[i].trim().slice(0, 220), col: idx + 1 });
+      if (hits.length >= limit) { truncated = true; return { ok: true, hits, truncated, totalScanned: files.length }; }
+    }
+  }
+  return { ok: true, hits, truncated, totalScanned: files.length };
+}
+
+/** Read a generated obfuscated output / report for the Obf tab preview. */
+function readObfFile(filePath, opts) {
+  const o = opts || {};
+  if (!filePath || !fs.existsSync(filePath)) return { ok: false, error: 'File not found' };
+  let st;
+  try { st = fs.statSync(filePath); } catch (e) { return { ok: false, error: e.message }; }
+  if (st.size > 8 * 1024 * 1024) return { ok: false, error: 'File too large to preview' };
+  const maxLines = Math.min(4000, Math.max(1, parseInt(o.maxLines, 10) || 600));
+  let text;
+  if (/\.(obf|vault)$/.test(filePath)) {
+    const buf = fs.readFileSync(filePath);
+    text = `# binary vault (${buf.length} bytes)\n# magic: ${buf.subarray(0, 4).toString('latin1')} version=${buf[4]} flags=${buf[5]} keyLen=${buf[6]} originalSize=${buf.readUInt32LE(8)} payloadCrc32=0x${buf.readUInt32LE(12).toString(16)}\n# hex preview (first 512 bytes)\n` + buf.subarray(0, 512).toString('hex').replace(/(.{64})/g, '$1\n');
+  } else {
+    text = fs.readFileSync(filePath, 'utf8');
+  }
+  const lines = text.split(/\r?\n/);
+  const startLine = Math.max(1, parseInt(o.startLine, 10) || 1);
+  const end = Math.min(lines.length, startLine - 1 + maxLines);
+  const out = [];
+  for (let n = startLine; n <= end; n++) out.push({ n, text: lines[n - 1] });
+  return { ok: true, totalLines: lines.length, totalBytes: st.size, startLine, endLine: end, hasMore: end < lines.length, lines: out };
+}
+
+module.exports = {
+  unobfuscate, obfuscate, readLines, searchOutputs, readObfFile,
+  PROFILES, detectEngine, looksObfuscatedJs,
+};

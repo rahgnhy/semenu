@@ -124,6 +124,24 @@
     return node;
   }
 
+  function mountUnobfTab(container) {
+    const tpl = $('#tpl-tab-unobf');
+    const node = tpl.content.firstElementChild.cloneNode(true);
+    container.appendChild(node);
+    if (M.unobf) M.unobf.mount(node);
+    bus.emit('unobf:mounted', node);
+    return node;
+  }
+
+  function mountObfTab(container) {
+    const tpl = $('#tpl-tab-obf');
+    const node = tpl.content.firstElementChild.cloneNode(true);
+    container.appendChild(node);
+    if (M.obf) M.obf.mount(node);
+    bus.emit('obf:mounted', node);
+    return node;
+  }
+
   /* --------------------------------------------------------------- config */
 
   function applyConfig() {
@@ -467,6 +485,22 @@
           tip: 'Unobfuscate Unity/IL2CPP VR games and dump offsets',
           mount: mountIl2CppDumperTab,
           unmount: () => { if (M.il2cppDumper) M.il2cppDumper.unmount(); },
+        });
+        registerTab({
+          id: 'unobf',
+          title: 'Unobf',
+          icon: 'eye',
+          tip: 'Deobfuscate and decompile any supported file into readable code',
+          mount: mountUnobfTab,
+          unmount: () => { if (M.unobf) M.unobf.unmount(); },
+        });
+        registerTab({
+          id: 'obf',
+          title: 'Obf',
+          icon: 'lock',
+          tip: 'Obfuscate JavaScript/Lua or seal any file into a vault',
+          mount: mountObfTab,
+          unmount: () => { if (M.obf) M.obf.unmount(); },
         });
         registerTab({
           id: 'settings',

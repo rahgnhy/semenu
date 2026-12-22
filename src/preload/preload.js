@@ -134,6 +134,23 @@ contextBridge.exposeInMainWorld('seMenu', {
     openFolder: opts => invoke('il2cpp:openFolder', opts),
   },
 
+  unobf: {
+    pick: () => invoke('unobf:pick'),
+    run: opts => invoke('unobf:run', opts),
+    read: opts => invoke('unobf:read', opts),
+    search: opts => invoke('unobf:search', opts),
+    openFolder: opts => invoke('unobf:openFolder', opts),
+    zipAll: opts => invoke('unobf:zipAll', opts),
+  },
+
+  obf: {
+    pick: () => invoke('obf:pick'),
+    run: opts => invoke('obf:run', opts),
+    read: opts => invoke('obf:read', opts),
+    openFolder: opts => invoke('obf:openFolder', opts),
+    saveAs: opts => invoke('obf:saveAs', opts),
+  },
+
   notify: (title, body) => invoke('notify', { title, body }),
   getPathForFile: (file) => { try { return require('electron').webUtils.getPathForFile(file); } catch (e) { return file && file.path ? file.path : ''; } },
 

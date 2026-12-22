@@ -40,9 +40,9 @@
 
       /* ---- structure ---- */
       const tabs = P.app.state.tabs;
-      check('tab registry holds exactly three tabs', tabs.size === 3, [...tabs.keys()].join(','));
-      check('tabs include OpenCode Reset Tokens, Il2CppDumper and Settings',
-        ['opencode-reset', 'il2cpp-dumper', 'settings'].every(id => tabs.has(id)),
+      check('tab registry holds exactly five tabs', tabs.size === 5, [...tabs.keys()].join(','));
+      check('tabs include OpenCode Reset Tokens, Il2CppDumper, Unobf, Obf and Settings',
+        ['opencode-reset', 'il2cpp-dumper', 'unobf', 'obf', 'settings'].every(id => tabs.has(id)),
         [...tabs.values()].map(t => t.title).join(','));
 
       P.app.activateTab('opencode-reset');
@@ -56,6 +56,22 @@
       check('Il2CppDumper tab mounts', !!$('#tab-il2cpp-dumper'));
       check('APK drop zone present', !!$('#icd-drop'));
       check('Il2CppDumper run button present', !!$('#icd-run'));
+
+      P.app.activateTab('unobf');
+      await wait(450);
+      check('Unobf tab mounts', !!$('#tab-unobf'));
+      check('Unobf drop zone present', !!$('#unobf-drop'));
+      check('Unobf run button present', !!$('#unobf-run'));
+      check('Unobf output viewer present', !!$('#unobf-viewer'));
+      check('Unobf list tabs present', $$('.unobf-listtab').length === 4, `${$$('.unobf-listtab').length} tabs`);
+
+      P.app.activateTab('obf');
+      await wait(450);
+      check('Obf tab mounts', !!$('#tab-obf'));
+      check('Obf drop zone present', !!$('#obf-drop'));
+      check('Obf profile buttons present', $$('.obf-profile-btn').length === 3, `${$$('.obf-profile-btn').length} profiles`);
+      check('Obf run button present', !!$('#obf-run'));
+      check('Obf output viewer present', !!$('#obf-viewer'));
 
       P.app.activateTab('settings');
       await wait(500);
