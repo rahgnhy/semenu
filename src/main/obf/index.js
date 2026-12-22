@@ -344,7 +344,7 @@ function processElf(R, buf, virt, outBase, entry) {
     const symCount = symsText ? symsText.trim().split('\n').length : 0;
     const header = [
       `# ${virt}`,
-      `# ELF ${info.header.bits}-bit ${info.header.endian === 'little' ? 'LE' : 'BE'} type=${info.header.type} arch=${elfMachineName(info.header.machine)} (e_machine=${info.header.machine}) entry=0x${info.header.entry.toString(16)}`,
+      `# ELF ${info.header.bits}-bit ${info.header.little ? 'LE' : 'BE'} type=${info.header.type} arch=${elfMachineName(info.header.machine)} (e_machine=${info.header.machine}) entry=0x${info.header.entry.toString(16)}`,
       `# sections=${info.counts.sections} segments=${info.segments.length} symbols=${info.counts.symbols} (symtab=${info.counts.symtab}, dynsym=${info.counts.dynsym})`,
       info.interpreter ? `# interpreter=${info.interpreter}` : null,
       '',

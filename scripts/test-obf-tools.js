@@ -274,7 +274,7 @@ const main = (async () => {
       check('Gilla UNOBF: native lib symbol table decoded', !!elf && elf.lines > 1000, elf && `${elf.lines} lines`);
       if (elf) {
         const sym = fs.readFileSync(path.join(r.outDir, ...elf.rel.split('/')), 'utf8');
-        check('Gilla UNOBF: symbol file lists real symbols', /# defined symbols/.test(sym) && /(T|t|W|w) /.test(sym) && /ELF 64-bit.*AArch64/.test(sym), sym.split('\n')[1]);
+        check('Gilla UNOBF: symbol file lists real symbols', /# defined symbols/.test(sym) && /(T|t|W|w) /.test(sym) && /ELF 64-bit LE.*AArch64/.test(sym), sym.split('\n')[1]);
       }
       check('Gilla UNOBF: report.md and report.json exist', fs.existsSync(path.join(r.outDir, 'report.md')) && fs.existsSync(path.join(r.outDir, 'report.json')));
       // class spot checks
