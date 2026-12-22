@@ -37,7 +37,7 @@
   const LANG_ICON = {
     java: 'code', smali: 'terminal', javascript: 'braces', xml: 'file-text', json: 'braces',
     lua: 'code', shell: 'terminal', python: 'code', csharp: 'code', symbols: 'hash',
-    markdown: 'file-text', text: 'file-text', markup: 'file-text',
+    markdown: 'file-text', text: 'file-text', markup: 'file-text', asm: 'cpu',
   };
 
   /* ---------------------------------------------------------------- status */
@@ -336,7 +336,7 @@
       { label: 'Detect', state: 'ok', value: `${res.label || res.kind || 'file'}` },
       { label: 'Unpack', state: 'ok', value: `${fmtInt(m.entries)} entries inspected` },
       { label: 'Decode', state: m.readable ? 'ok' : 'warn', value: `${fmtInt(m.readable)} readable source${m.readable === 1 ? '' : 's'} written` },
-      { label: 'Index', state: m.classes ? 'ok' : 'skip', value: m.classes ? `${fmtInt(m.classes)} classes, ${fmtInt(m.methods)} methods` : 'no DEX classes' },
+      { label: 'Index', state: m.classes ? 'ok' : 'skip', value: m.classes ? `${fmtInt(m.dexClasses != null ? m.dexClasses : m.classes)} classes${m.nativeClasses ? ` + ${fmtInt(m.nativeClasses)} native` : ''}, ${fmtInt(m.methods)} methods` : 'no classes' },
       { label: 'Report', state: m.errors ? 'warn' : 'ok', value: `${fmtInt(m.errors)} error${m.errors === 1 ? '' : 's'}, ${fmtInt(m.warnings)} warning${m.warnings === 1 ? '' : 's'}` },
     ]);
   }
@@ -357,7 +357,7 @@
     const eng = res && res.engine;
     box.appendChild(metricTile('Entries', res ? fmtInt(m.entries) : '-', 'inspected'));
     box.appendChild(metricTile('Readable', res ? fmtInt(m.readable) : '-', 'decoded sources'));
-    box.appendChild(metricTile('Classes', res ? fmtInt(m.classes) : '-', res && m.methods != null ? `${fmtInt(m.methods)} methods` : 'from DEX'));
+    box.appendChild(metricTile('Classes', res ? fmtInt(m.classes) : '-', res && m.nativeClasses ? `${fmtInt(m.dexClasses)} DEX + ${fmtInt(m.nativeClasses)} native AArch64` : (res && m.methods != null ? `${fmtInt(m.methods)} methods` : 'from DEX')));
     box.appendChild(metricTile('Engine', eng ? eng.name : '-', eng ? `confidence ${eng.confidence}` : 'not detected'));
     box.appendChild(metricTile('Output', res ? fmtSize(m.bytesOut) : '-', res ? `from ${fmtSize(m.bytesIn)}` : 'written'));
     box.appendChild(metricTile('Run', res ? `${fmtInt(m.durationMs)} ms` : '-', res ? `${fmtInt(m.errors)} errors \u00b7 ${fmtInt(m.warnings)} warnings` : 'not run', res ? (m.errors ? 'warn' : 'ok') : null));
@@ -607,7 +607,7 @@
             h('span', { class: 'unobf-item-icon', html: icon(srcIcon(s.language), 13) }),
             h('span', { class: 'unobf-item-text' },
               h('span', { class: 'unobf-item-title', text: s.rel, title: s.rel }),
-              h('span', { class: 'unobf-item-sub', text: `${s.language} \u00b7 ${fmtInt(s.lines)} lines \u00b7 ${fmtSize(s.bytes)}` }),
+              h('span', { class: 'unobf-item-sub', text: `${s.language} \u00b7 ${fmtInt(s.lines)} lines \u00b7 ${s.onDemand ? 'generated on demand' : fmtSize(s.bytes)}` }),
             ),
           ],
         }));
@@ -622,12 +622,19 @@
         list.appendChild(h('div', { class: 'unobf-hint', style: 'padding:12px;', text: 'No DEX classes in this input. Sources, scripts and symbols are on the Sources tab.' }));
         return;
       }
-      const matched = classes.filter(c => !f || c.name.toLowerCase().includes(f) || (c.sourceFile || '').toLowerCase().includes(f));
-      if (!matched.length) { list.appendChild(h('div', { class: 'unobf-hint', style: 'padding:12px;', text: 'No class matches the filter.' })); return; }
+      const methodMatches = (c, q) => (c.methods || []).some(m => (m.signature || '').toLowerCase().includes(q) || (m.name || '').toLowerCase().includes(q));
+      const matched = f
+        ? classes.filter(c => c.name.toLowerCase().includes(f) || (c.sourceFile || '').toLowerCase().includes(f) || methodMatches(c, f))
+        : classes;
+      if (!matched.length) { list.appendChild(h('div', { class: 'unobf-hint', style: 'padding:12px;', text: 'No class or function matches the filter.' })); return; }
       const CAP = 500;
+      const METHOD_CAP = 400;
       const shown = matched.slice(0, CAP);
       for (const c of shown) {
-        const open = S.expanded.has(c.descriptor);
+        const nameHit = !f || c.name.toLowerCase().includes(f) || (c.sourceFile || '').toLowerCase().includes(f);
+        const allMethods = c.methods || [];
+        const methods = f ? allMethods.filter(m => nameHit || (m.signature || '').toLowerCase().includes(f) || (m.name || '').toLowerCase().includes(f)) : allMethods;
+        const open = S.expanded.has(c.descriptor) || (!nameHit && methods.length > 0 && matched.length <= 50);
         const head = h('div', {
           class: 'unobf-class-head' + (S.activeSource === c.rel ? ' active' : ''),
           tabindex: '0',
@@ -642,13 +649,13 @@
           h('span', { class: 'unobf-class-caret', html: icon(open ? 'chevron-down' : 'chevron-right', 12) }),
           h('span', { class: 'unobf-item-text' },
             h('span', { class: 'unobf-item-title', text: c.name, title: c.name }),
-            h('span', { class: 'unobf-item-sub', text: `${(c.methods || []).length} methods${c.sourceFile ? ' \u00b7 ' + c.sourceFile : ''}` }),
+            h('span', { class: 'unobf-item-sub', text: `${fmtInt(allMethods.length)} ${c.native ? 'functions' : 'methods'}${c.sourceFile ? ' \u00b7 ' + c.sourceFile : ''}${f && !nameHit ? ` \u00b7 ${fmtInt(methods.length)} match filter` : ''}` }),
           ),
         );
         const wrap = h('div', { class: 'unobf-class' + (open ? ' open' : '') }, head);
         if (open) {
           const mlist = h('div', { class: 'unobf-methods' });
-          for (const m of (c.methods || [])) {
+          for (const m of methods.slice(0, METHOD_CAP)) {
             mlist.appendChild(h('button', {
               class: 'unobf-method',
               title: `line ${m.line}`,
@@ -657,6 +664,9 @@
               h('span', { class: 'unobf-method-sig', text: m.signature || m.name }),
               h('span', { class: 'unobf-method-line', text: `L${m.line}` }),
             ));
+          }
+          if (methods.length > METHOD_CAP) {
+            mlist.appendChild(h('div', { class: 'unobf-hint', style: 'padding:8px;', text: `Showing first ${fmtInt(METHOD_CAP)} of ${fmtInt(methods.length)} - type in the filter to narrow${c.native ? ' (full index: ' + c.rel.replace(/^native\//, 'native/').replace(/\.asm\.txt$/, '.functions.txt') + ')' : ''}.` }));
           }
           wrap.appendChild(mlist);
         }
@@ -794,7 +804,7 @@
         h('span', { class: 'unobf-viewbar-icon', html: icon(srcIcon(lang), 14) }),
         h('div', { class: 'unobf-viewbar-text' },
           h('div', { class: 'unobf-viewbar-name', text: rel, title: rel }),
-          h('div', { class: 'unobf-viewbar-meta', id: 'unobf-viewer-meta', text: meta ? `${lang} \u00b7 ${fmtSize(meta.bytes)}${meta.note ? ' \u00b7 ' + meta.note : ''}` : lang }),
+          h('div', { class: 'unobf-viewbar-meta', id: 'unobf-viewer-meta', text: meta ? `${lang} \u00b7 ${meta.onDemand ? fmtInt(meta.lines) + ' lines (on demand)' : fmtSize(meta.bytes)}${meta.note ? ' \u00b7 ' + meta.note : ''}` : lang }),
         ),
       ),
       h('div', { class: 'unobf-viewbar-actions' },

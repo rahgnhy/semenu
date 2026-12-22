@@ -551,12 +551,14 @@ function registerIpc() {
      the Unobf tab uses (DEX -> Java, payload JS/Lua/ELF/JSON/scripts, nested
      archives), returned in the dumper's response shape so the tab can list and
      open every generated file without changing its layout. */
-  function genericApkDump(apkPath, reason) {
+  async function genericApkDump(apkPath, reason) {
     let r;
-    try { r = obf.unobfuscate({ filePath: apkPath }); }
+    try { r = await obf.unobfuscate({ filePath: apkPath }); }
     catch (e) { return { ok: false, error: 'generic dump failed: ' + e.message }; }
     if (!r.ok) return { ok: false, error: r.error || 'generic dump produced no readable output' };
-    const files = r.sources.map(s => ({
+    // On-demand native listings have no file on disk (they are generated when
+    // viewed in the Unobf tab), so the Dumper's file explorer lists real files only.
+    const files = r.sources.filter(s => !s.onDemand).map(s => ({
       name: s.rel,
       path: path.join(r.outDir, ...s.rel.split('/')),
       size: s.bytes,
@@ -629,7 +631,7 @@ function registerIpc() {
     } catch (e) {
       // Not a readable APK payload set: try the generic decoder so any game
       // type still produces files.
-      const g = genericApkDump(apkPath, e.message);
+      const g = await genericApkDump(apkPath, e.message);
       if (g.ok) return g;
       return { ok: false, error: e.message, outDir, extractDir };
     }
@@ -1001,18 +1003,18 @@ function registerIpc() {
     const filePath = opts && opts.filePath;
     if (!filePath || !fs.existsSync(filePath)) return { ok: false, error: 'File not found' };
     try {
-      const r = obf.unobfuscate({ filePath, options: (opts && opts.options) || {} });
+      const r = await obf.unobfuscate({ filePath, options: (opts && opts.options) || {} });
       return r;
     } catch (e) {
       return { ok: false, error: e.message };
     }
   });
 
-  handle('unobf:read', (opts) => {
+  handle('unobf:read', async (opts) => {
     const outDir = opts && opts.outDir;
     const rel = opts && opts.rel;
     if (!outDir || !rel) return { ok: false, error: 'missing outDir/rel' };
-    try { return obf.readLines(outDir, rel, opts || {}); }
+    try { return await obf.readLinesAsync(outDir, rel, opts || {}); }
     catch (e) { return { ok: false, error: e.message }; }
   });
 
@@ -1549,6 +1551,13 @@ async function bootstrap() {
         out.classes = await js(`(() => { document.querySelector('.unobf-listtab[data-list="classes"]').click(); const heads = document.querySelectorAll('.unobf-class-head'); if (!heads.length) return { heads: 0 }; heads[0].click(); const methods = document.querySelectorAll('.unobf-method'); return { heads: heads.length, methods: methods.length, firstName: heads[0].querySelector('.unobf-item-title').textContent, firstMethod: methods[0] ? methods[0].querySelector('.unobf-method-sig').textContent : null }; })()`);
         await sleep(700);
         out.afterClass = await js(`(() => { const n = document.querySelector('#unobf-viewer .unobf-viewbar-name'); const rows = document.querySelectorAll('#unobf-viewer .unobf-vrow'); const first = rows[0] ? rows[0].querySelector('.unobf-vline').textContent : null; return { name: n ? n.textContent : null, rows: rows.length, first }; })()`);
+        // native pseudo-class: filter to frida-inject, expand, confirm method cap, jump to a function in the on-demand listing
+        out.nativeList = await js(`(() => { const f = document.getElementById('unobf-list-filter'); f.value = 'native/frida'; f.dispatchEvent(new Event('input', { bubbles: true })); const heads = Array.from(document.querySelectorAll('.unobf-class-head')); const frida = heads.find(h => /frida-inject/.test(h.querySelector('.unobf-item-title').textContent)); if (!frida) return { heads: heads.length }; frida.click(); return { heads: heads.length, title: frida.querySelector('.unobf-item-title').textContent, sub: frida.querySelector('.unobf-item-sub').textContent }; })()`);
+        await sleep(500);
+        out.nativeMethods = await js(`(() => { const btns = Array.from(document.querySelectorAll('.unobf-method')); const hint = document.querySelector('.unobf-methods .unobf-hint'); const pick = btns.find(b => /!/.test(b.querySelector('.unobf-method-sig').textContent)) || btns[0]; const sig = pick ? pick.querySelector('.unobf-method-sig').textContent : null; if (pick) pick.click(); return { rendered: btns.length, hint: hint ? hint.textContent : null, sig }; })()`);
+        await sleep(900);
+        out.afterNative = await js(`(() => { const n = document.querySelector('#unobf-viewer .unobf-viewbar-name'); const meta = document.querySelector('#unobf-viewer-meta'); const rows = document.querySelectorAll('#unobf-viewer .unobf-vrow'); const first = rows[0] ? rows[0].querySelector('.unobf-vline').textContent : null; const t = document.querySelector('#unobf-viewer .unobf-vrow.target'); return { name: n ? n.textContent : null, meta: meta ? meta.textContent : null, rows: rows.length, first, target: t ? t.querySelector('.unobf-vline').textContent : null }; })()`);
+        await js(`(() => { const f = document.getElementById('unobf-list-filter'); f.value = ''; f.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
         // entries tab
         out.entries = await js(`(() => { document.querySelector('.unobf-listtab[data-list="entries"]').click(); const items = Array.from(document.querySelectorAll('#unobf-list .unobf-item')); const statuses = {}; for (const it of items) { const b = it.querySelector('.unobf-item-sub'); const k = b ? b.textContent.split(' ')[0] : '?'; statuses[k] = (statuses[k] || 0) + 1; } return { count: items.length, statuses, samples: items.slice(0, 4).map(i => i.querySelector('.unobf-item-title').textContent) }; })()`);
         // literal search

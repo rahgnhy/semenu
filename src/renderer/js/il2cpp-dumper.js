@@ -378,7 +378,9 @@
         { key: 'decrypt', label: 'IL2CPP', state: 'skip', value: 'not an IL2CPP build' },
         { key: 'repair', label: 'Decode', state: 'ok', value: `${gs.readable ?? files.length} readable of ${gs.entries ?? files.length} entries` },
         { key: 'dump', label: 'Dump', state: files.length ? 'ok' : 'warn', value: files.length ? `${files.length} file${files.length === 1 ? '' : 's'}` : 'no files' },
-        { key: 'analyse', label: 'Report', state: 'ok', value: `${gs.classes ?? 0} classes, ${gs.methods ?? 0} methods` },
+        { key: 'analyse', label: 'Report', state: 'ok', value: gs.nativeClasses
+          ? `${gs.dexClasses ?? 0} DEX classes, ${gs.dexMethods ?? 0} methods + ${gs.nativeClasses} native (${fmtInt(gs.nativeFunctions ?? 0)} functions)`
+          : `${gs.classes ?? 0} classes, ${gs.methods ?? 0} methods` },
       ];
       for (const step of gsteps) {
         list.appendChild(h('li', { class: 'icd-flow-step', dataset: { state: step.state } },
@@ -461,10 +463,13 @@
     if (res && res.generic) {
       const gs = res.genericSummary || {};
       const eng = (res.engine && res.engine.name) || 'Generic archive';
+      const dexClasses = gs.dexClasses != null ? gs.dexClasses : gs.classes;
+      const dexMethods = gs.dexMethods != null ? gs.dexMethods : gs.methods;
       box.appendChild(metricTile('Files', fmtInt((res.files || []).length), 'generated'));
       box.appendChild(metricTile('Readable', fmtInt(gs.readable), 'decoded sources'));
-      box.appendChild(metricTile('Classes', fmtInt(gs.classes), 'DEX -> Java'));
-      box.appendChild(metricTile('Methods', fmtInt(gs.methods), 'decompiled'));
+      box.appendChild(metricTile('Classes', fmtInt(dexClasses), 'DEX -> Java'));
+      box.appendChild(metricTile('Methods', fmtInt(dexMethods), 'decompiled'));
+      if (gs.nativeClasses) box.appendChild(metricTile('Native', fmtInt(gs.nativeFunctions), `${fmtInt(gs.nativeClasses)} AArch64 image${gs.nativeClasses === 1 ? '' : 's'}`));
       const engTile = metricTile('Engine', eng, `confidence ${res.engine && res.engine.confidence != null ? res.engine.confidence : '-'}`);
       if (eng.length > 18) {
         const v = engTile.querySelector('.icd-metric-value');
@@ -1148,7 +1153,9 @@
         ['engine', eng.name || 'Generic archive'],
         ['confidence', eng.confidence != null ? String(eng.confidence) : '-'],
         ['entries inspected', fmtInt(gs.entries)],
-        ['classes / methods', `${fmtInt(gs.classes)} / ${fmtInt(gs.methods)}`],
+        ['classes / methods', gs.nativeClasses
+          ? `${fmtInt(gs.dexClasses)} DEX / ${fmtInt(gs.dexMethods)} methods + ${fmtInt(gs.nativeClasses)} native / ${fmtInt(gs.nativeFunctions)} functions`
+          : `${fmtInt(gs.classes)} / ${fmtInt(gs.methods)}`],
         ['errors / warnings', `${fmtInt(gs.errors)} / ${fmtInt(gs.warnings)}`],
         ['output folder', res.outDir],
       ]),

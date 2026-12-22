@@ -37,6 +37,7 @@ const LABELS = {
   vault: 'SE-MENU vault (.obf)',
   image: 'Image',
   png: 'PNG image',
+  pcm: 'Raw PCM audio',
 };
 
 function extOf(name) {
@@ -259,6 +260,9 @@ function detectBuffer(buf, name) {
   }
   if (head.length >= 8 && head[0] === 0x89 && head.toString('latin1', 1, 4) === 'PNG') {
     return { kind: 'png', label: LABELS.png, confidence: 1, evidence: ['PNG signature'], meta: {} };
+  }
+  if (ext === '.pcm') {
+    return { kind: 'pcm', label: LABELS.pcm, confidence: 0.7, evidence: ['headerless .pcm extension'], meta: {} };
   }
   if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
     return { kind: 'image', label: 'JPEG image', confidence: 1, evidence: ['JPEG SOI'], meta: {} };

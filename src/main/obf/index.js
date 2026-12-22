@@ -20,6 +20,8 @@ const { openZip, isZip } = require('./zip');
 const { detectBuffer, printableRatio } = require('./detect');
 const { decodeAxml } = require('./axml');
 const { decodeArsc } = require('./arsc');
+const arm64 = require('./arm64');
+const media = require('./media');
 const elfLib = require('./elf');
 const { DexFile, fingerprintDex, accessToString, CLASS_ACC } = require('./dex');
 const java = require('./dex-java');
@@ -200,7 +202,7 @@ function makeRun(outDir, filePath, name) {
     entries: [],
     errors: [],
     warnings: [],
-    counters: { files: 0, dex: 0, classes: 0, methods: 0, jsDeobf: 0, stringsFolded: 0, totalBytesIn: 0, totalBytesOut: 0 },
+    counters: { files: 0, dex: 0, classes: 0, methods: 0, nativeClasses: 0, nativeFunctions: 0, jsDeobf: 0, stringsFolded: 0, totalBytesIn: 0, totalBytesOut: 0 },
     startedAt: Date.now(),
   };
 }
@@ -219,6 +221,7 @@ function addSource(R, rel, meta) {
     note: meta.note || '',
     virtual: meta.virtual || rel,
   };
+  if (meta.onDemand) entry.onDemand = true;
   R.sources.push(entry);
   R.counters.totalBytesOut += bytes;
   return entry;
@@ -337,7 +340,7 @@ function elfMachineName(m) {
   return names[m] || `machine#${m}`;
 }
 
-function processElf(R, buf, virt, outBase, entry) {
+async function processElf(R, buf, virt, outBase, entry) {
   try {
     const info = elfLib.parseElf(buf);
     const symsText = elfLib.symbolsToText(info.symbols, { onlyDefined: true });
@@ -356,16 +359,87 @@ function processElf(R, buf, virt, outBase, entry) {
       '# defined symbols: addr type size name',
       symsText || '# (no defined symbols)',
     ].filter(x => x !== null).join('\n') + '\n';
-    const rel = uniqueRel(R.used, 'symbols/' + outBase + '.symbols.txt');
-    writeOut(R.outDir, rel, header);
+    const symRel = uniqueRel(R.used, 'symbols/' + outBase + '.symbols.txt');
+    writeOut(R.outDir, symRel, header);
     const dynCount = (info.dynamic.needed || []).length + (info.dynamic.soname ? 1 : 0) + (info.dynamic.rpath ? 1 : 0) + (info.dynamic.runpath ? 1 : 0);
     const note = `ELF ${elfMachineName(info.header.machine)} ${info.header.bits}-bit, ${info.counts.sections} sections, ${symCount} defined symbols, ${dynCount} dynamic entries`;
-    const s = addSource(R, rel, { title: virt + ' — symbols', language: 'symbols', kind: 'elf', lines: countLines(header), note, virtual: virt });
-    if (entry) { entry.readable = rel; entry.note = note; entry.elf = { bits: info.header.bits, machine: info.header.machine, sections: info.counts.sections, symbols: symCount }; }
+    const s = addSource(R, symRel, { title: virt + ' — symbols', language: 'symbols', kind: 'elf', lines: countLines(header), note, virtual: virt });
+    if (entry) { entry.symbols = symRel; entry.readable = symRel; entry.note = note; entry.elf = { bits: info.header.bits, machine: info.header.machine, sections: info.counts.sections, symbols: symCount }; }
+
+    // Native code: AArch64 .text/.plt disassembled into readable lines.
+    if (info.header.machine === 183 && info.header.bits === 64) {
+      let ctx = null;
+      let wantVirtual = false;
+      try {
+        const textSec = info.section('.text');
+        wantVirtual = !!(textSec && textSec.size > arm64.STATIC_TEXT_LIMIT);
+        ctx = await arm64.analyzeElf(buf, info, virt, { virtual: wantVirtual });
+      } catch (e) {
+        R.warnings.push(`${virt}: native disassembly failed: ${e.message}`);
+      }
+      if (ctx) {
+        const asmRel = uniqueRel(R.used, 'native/' + outBase + '.asm.txt');
+        const fnRel = uniqueRel(R.used, 'native/' + outBase + '.functions.txt');
+        const label = outBase.split('/').pop();
+        const baseNote = `${ctx.functions.length} functions, ${ctx.pltNames.size} PLT imports, ${ctx.regions.map(r => r.name + ' ' + r.size + ' bytes').join(' + ')}`;
+        if (wantVirtual) {
+          arm64.registerVirtual(R.outDir, ctx, asmRel);
+          addSource(R, asmRel, {
+            title: virt + ' — native disassembly (on demand)', language: 'asm', kind: 'asm',
+            lines: ctx.totalLines, note: `AArch64 disassembly generated on demand from the binary: ${baseNote}`,
+            virtual: virt, onDemand: true,
+          });
+        } else {
+          const listing = arm64.renderAll(ctx);
+          writeOut(R.outDir, asmRel, listing);
+          addSource(R, asmRel, {
+            title: virt + ' — native disassembly', language: 'asm', kind: 'asm',
+            lines: ctx.totalLines, note: `complete AArch64 disassembly: ${baseNote}`, virtual: virt,
+          });
+        }
+        const fnText = arm64.functionsIndex(ctx, virt, asmRel);
+        writeOut(R.outDir, fnRel, fnText);
+        addSource(R, fnRel, {
+          title: virt + ' — native function index', language: 'text', kind: 'functions',
+          lines: countLines(fnText), note: `${ctx.functions.length} functions with addresses, sizes and listing line numbers`, virtual: virt,
+        });
+        const textRegion = ctx.regions[0];
+        const methods = ctx.functions.map(f => ({
+          name: f.name,
+          signature: `${f.name} @ 0x${f.addr.toString(16)} (${f.size} B)`,
+          line: textRegion.startLine + Math.floor((f.addr - textRegion.addr) / 4),
+          endLine: textRegion.startLine + Math.floor((f.addr + f.size - 1 - textRegion.addr) / 4),
+        }));
+        R.classes.push({
+          descriptor: 'native:' + asmRel,
+          name: `native/${label} (AArch64)`,
+          sourceFile: null,
+          rel: asmRel,
+          lines: ctx.totalLines,
+          native: true,
+          functionsIndex: fnRel,
+          methods,
+        });
+        R.counters.classes++;
+        R.counters.methods += methods.length;
+        R.counters.nativeClasses++;
+        R.counters.nativeFunctions += methods.length;
+        if (entry) {
+          entry.asm = asmRel;
+          entry.functionsIndex = fnRel;
+          entry.readable = asmRel;
+          entry.native = { arch: 'AArch64', functions: ctx.functions.length, imports: ctx.pltNames.size, listing: wantVirtual ? 'on-demand' : 'static' };
+          entry.note = `ELF AArch64 ${info.header.bits}-bit, ${info.counts.sections} sections, ${symCount} symbols, ${ctx.functions.length} functions disassembled${wantVirtual ? ' (on-demand listing)' : ''}`;
+          entry.status = 'disassembled';
+        }
+      }
+    } else if (info.section && info.section('.text')) {
+      R.warnings.push(`${virt}: native disassembly covers AArch64 only (machine ${info.header.machine}); symbol listing written`);
+    }
     return s;
   } catch (e) {
     R.warnings.push(`${virt}: ELF parse failed: ${e.message}`);
-    if (entry) { entry.note = 'ELF parse failed: ' + e.message; entry.error = e.message; }
+    if (entry) { entry.note = 'ELF parse failed: ' + e.message; entry.error = e.message; entry.status = 'error'; }
     return null;
   }
 }
@@ -396,7 +470,7 @@ function processDex(R, buf, virt, outBase, entry, prefixDir) {
         writeOut(R.outDir, rel, smali);
         const defined = dex.classes.reduce((n, c) => n + c.directMethods.length + c.virtualMethods.length, 0);
         addSource(R, rel, { title: `${virt} — smali`, language: 'smali', kind: 'smali', lines: countLines(smali), note: `full Dalvik disassembly (${sum.counts.classes} classes, ${defined} defined methods, 0 decode errors)`, virtual: virt });
-        if (entry) entry.smali = rel;
+        if (entry) { entry.smali = rel; if (!entry.readable) entry.readable = rel; }
       } else {
         R.warnings.push(`${virt}: smali output exceeds 64 MB; skipped`);
       }
@@ -469,7 +543,7 @@ function processDotnet(R, buf, virt, outBase, entry) {
 
 /* ------------------------------------------------------- generic dispatch */
 
-function processBuffer(R, buf, virt, depth, prefixDir) {
+async function processBuffer(R, buf, virt, depth, prefixDir) {
   R.counters.totalBytesIn += buf.length;
   const name = virt.split('/').pop();
   let det;
@@ -489,7 +563,7 @@ function processBuffer(R, buf, virt, depth, prefixDir) {
     entry.status = 'container';
     entry.note = `${det.label}${det.evidence && det.evidence.length ? ' — ' + det.evidence.join('; ') : ''}`;
     if (depth >= 3) { entry.status = 'skipped'; entry.note = 'nested archive depth limit reached'; return; }
-    expandArchive(R, buf, virt, depth, prefixDir, entry);
+    await expandArchive(R, buf, virt, depth, prefixDir, entry);
     return;
   }
 
@@ -499,7 +573,7 @@ function processBuffer(R, buf, virt, depth, prefixDir) {
       const inner = (prefixDir ? prefixDir + '/' : '') + safeRel(outRelFor(virt.replace(/\.obf$/i, '') + '.decoded'));
       const innerVirt = virt.replace(/\.obf$/i, '') + '::decoded';
       entry.note = 'SMOB vault decoded (CRC verified)';
-      processBuffer(R, dec, innerVirt, depth + 1, prefixDir);
+      await processBuffer(R, dec, innerVirt, depth + 1, prefixDir);
       entry.readable = (R.entries[R.entries.length - (R.entries.length ? 1 : 0)] || {}).readable || null;
     } catch (e) { entry.status = 'error'; entry.error = e.message; R.errors.push(`${virt}: vault decode failed: ${e.message}`); }
     return;
@@ -567,8 +641,8 @@ function processBuffer(R, buf, virt, depth, prefixDir) {
 
   // ELF
   if (kind === 'elf') {
-    processElf(R, buf, virt, outBase, entry);
-    entry.status = entry.readable ? 'symbols' : 'error';
+    await processElf(R, buf, virt, outBase, entry);
+    if (!entry.status) entry.status = entry.readable ? 'symbols' : 'error';
     return;
   }
 
@@ -628,6 +702,39 @@ function processBuffer(R, buf, virt, depth, prefixDir) {
     return;
   }
 
+  // PNG: decoded header, chunk table, CRCs, embedded text.
+  if (kind === 'png' || ext === '.png') {
+    const info = media.pngInfo(buf);
+    if (info.ok) {
+      const text = media.pngText(virt, info);
+      const rel = uniqueRel(R.used, 'readable/' + outBase.replace(/\.png$/i, '') + '.png.txt');
+      writeOut(R.outDir, rel, text);
+      const h = info.ihdr;
+      const note = `PNG ${h.width}x${h.height} ${h.bitDepth}-bit ${h.colorType === 6 ? 'RGBA' : h.colorType === 2 ? 'RGB' : h.colorType === 3 ? 'palette' : h.colorType === 4 ? 'gray+alpha' : 'gray'}, ${info.chunks.length} chunks${info.badCrc ? `, ${info.badCrc} CRC mismatch` : ''}`;
+      addSource(R, rel, { title: virt + ' — PNG info', language: 'text', kind: 'image-info', lines: countLines(text), note, virtual: virt });
+      entry.readable = rel; entry.note = note; entry.status = 'decoded';
+      entry.png = { width: h.width, height: h.height, bitDepth: h.bitDepth, colorType: h.colorType, chunks: info.chunks.length };
+      return;
+    }
+    R.warnings.push(`${virt}: PNG header parse failed: ${info.error}`);
+  }
+
+  // Headerless PCM audio: sample statistics and amplitude envelope.
+  if (ext === '.pcm' || kind === 'pcm') {
+    const info = media.pcmInfo(buf);
+    if (info.ok) {
+      const text = media.pcmText(virt, info);
+      const rel = uniqueRel(R.used, 'readable/' + outBase.replace(/\.pcm$/i, '') + '.pcm.txt');
+      writeOut(R.outDir, rel, text);
+      const note = `raw PCM analysed: ${info.samples} 16-bit LE samples, peak ${(info.peak / 32768).toFixed(2)} FS, RMS ${(info.rms / 32768).toFixed(2)} FS, ${info.clipped} clipped`;
+      addSource(R, rel, { title: virt + ' — PCM analysis', language: 'text', kind: 'audio-info', lines: countLines(text), note, virtual: virt });
+      entry.readable = rel; entry.note = note; entry.status = 'decoded';
+      entry.pcm = { samples: info.samples, peak: info.peak, rms: Math.round(info.rms), clipped: info.clipped };
+      return;
+    }
+    R.warnings.push(`${virt}: PCM analysis failed: ${info.error}`);
+  }
+
   // Images / audio / unknown binary: honesty over noise. List strings only for
   // small files and never dump megabytes of noise into the viewer.
   const isMedia = /\.(png|jpg|jpeg|webp|ogg|mp3|wav|pcm|ttf|otf|woff2?|ico)$/i.test(name) || ['image', 'png'].includes(kind);
@@ -655,7 +762,7 @@ function processBuffer(R, buf, virt, depth, prefixDir) {
   }
 }
 
-function expandArchive(R, buf, virt, depth, prefixDir, archiveEntry) {
+async function expandArchive(R, buf, virt, depth, prefixDir, archiveEntry) {
   let z;
   try { z = openZip(buf, virt); }
   catch (e) { R.errors.push(`${virt}: archive open failed: ${e.message}`); if (archiveEntry) { archiveEntry.status = 'error'; archiveEntry.error = e.message; } return; }
@@ -708,7 +815,7 @@ function expandArchive(R, buf, virt, depth, prefixDir, archiveEntry) {
       R.errors.push(`${childVirt}: ${err.message}`);
       continue;
     }
-    processBuffer(R, eb, childVirt, depth + 1, childPrefix);
+    await processBuffer(R, eb, childVirt, depth + 1, childPrefix);
   }
   if (archiveEntry) archiveEntry.entryCount = entries.length;
 }
@@ -734,6 +841,10 @@ function buildSummary(R, det, kind) {
       readableSources: R.sources.filter(s => s.kind !== 'report').length,
       classes: R.counters.classes,
       methods: R.counters.methods,
+      dexClasses: R.counters.classes - R.counters.nativeClasses,
+      dexMethods: R.counters.methods - R.counters.nativeFunctions,
+      nativeClasses: R.counters.nativeClasses,
+      nativeFunctions: R.counters.nativeFunctions,
       dexFiles: R.counters.dex,
       errors: R.errors.length,
       warnings: R.warnings.length,
@@ -752,10 +863,21 @@ function writeReports(R, summary, det) {
     summary,
     engine: R.engine || null,
     manifest: R.manifest || null,
-    classes: R.classes.map(c => ({
-      descriptor: c.descriptor, name: c.name, sourceFile: c.sourceFile, rel: c.rel, lines: c.lines,
-      methods: c.methods.map(m => ({ name: m.name, signature: m.signature, line: m.line, endLine: m.endLine, error: m.error || null })),
-    })),
+    classes: R.classes.map(c => {
+      const MAX_REPORT_NATIVE_METHODS = 1000;
+      const cap = c.native && c.methods.length > MAX_REPORT_NATIVE_METHODS ? MAX_REPORT_NATIVE_METHODS : c.methods.length;
+      const out = {
+        descriptor: c.descriptor, name: c.name, sourceFile: c.sourceFile, rel: c.rel, lines: c.lines,
+        methods: c.methods.slice(0, cap).map(m => ({ name: m.name, signature: m.signature, line: m.line, endLine: m.endLine, error: m.error || null })),
+      };
+      if (c.native) {
+        out.native = true;
+        out.methodsTotal = c.methods.length;
+        if (cap < c.methods.length) out.methodsTruncated = true;
+        if (c.functionsIndex) out.functionsIndex = c.functionsIndex;
+      }
+      return out;
+    }),
     sources: R.sources,
     entries: R.entries,
     errors: R.errors,
@@ -782,9 +904,14 @@ function writeReports(R, summary, det) {
   }
   if (R.classes.length) {
     md.push('## Classes');
+    const MAX_MD_METHODS = 200;
     for (const c of R.classes) {
-      md.push(`- \`${c.name}\`${c.sourceFile ? ` (${c.sourceFile})` : ''} — ${c.methods.length} methods — \`${c.rel}\``);
-      for (const m of c.methods) md.push(`  - \`${m.signature}\` (line ${m.line}${m.error ? `, error: ${m.error}` : ''})`);
+      md.push(`- \`${c.name}\`${c.sourceFile ? ` (${c.sourceFile})` : ''} — ${c.methods.length} ${c.native ? 'functions' : 'methods'} — \`${c.rel}\``);
+      for (const m of c.methods.slice(0, MAX_MD_METHODS)) md.push(`  - \`${m.signature}\` (line ${m.line}${m.error ? `, error: ${m.error}` : ''})`);
+      if (c.methods.length > MAX_MD_METHODS) {
+        const idx = c.native ? (R.entries.find(e => e.asm === c.rel) || {}).functionsIndex : null;
+        md.push(`  - ... ${c.methods.length - MAX_MD_METHODS} more — full list in report.json${idx ? ', readable index at ' + idx : ''}`);
+      }
     }
     md.push('');
   }
@@ -819,7 +946,7 @@ function writeReports(R, summary, det) {
  * Deobfuscate / decompile a file or archive into a readable output folder.
  * @param {{filePath: string, options?: object}} req
  */
-function unobfuscate(req) {
+async function unobfuscate(req) {
   const filePath = req && req.filePath;
   if (!filePath || !fs.existsSync(filePath)) return { ok: false, error: 'File not found: ' + filePath };
   const st = fs.statSync(filePath);
@@ -840,10 +967,10 @@ function unobfuscate(req) {
     if (['apk', 'apk-bundle', 'zip', 'jar'].includes(kind)) {
       const topEntry = { path: name, size: buf.length, kind, label: det.label, readable: null, note: 'top-level container', status: 'container' };
       R.entries.push(topEntry);
-      expandArchive(R, buf, name, 0, '', topEntry);
+      await expandArchive(R, buf, name, 0, '', topEntry);
       R.engine = topEntry.engine || R.engine || null;
     } else {
-      processBuffer(R, buf, name, 0, '');
+      await processBuffer(R, buf, name, 0, '');
       if (det.kind === 'dex') kind = 'dex';
     }
   } catch (e) {
@@ -853,13 +980,20 @@ function unobfuscate(req) {
   if (R.engine) {
     const ev = R.engine.evidence || [];
     const elfN = R.entries.filter(e => e.kind === 'elf').length;
-    const texN = R.entries.filter(e => e.status === 'readable' || e.status === 'decoded' || e.status === 'symbols' || e.status === 'strings').length;
+    const texN = R.entries.filter(e => ['readable', 'decoded', 'symbols', 'strings', 'disassembled'].includes(e.status)).length;
     const shellN = R.entries.filter(e => /\.(sh|bash)$/i.test(e.path)).length;
     const jsN = R.entries.filter(e => /\.(js|mjs|cjs)$/i.test(e.path) && e.status === 'readable').length;
-    if (elfN) ev.push(`${elfN} ELF native binar${elfN === 1 ? 'y' : 'ies'} parsed into section + symbol listings`);
+    const dexClasses = R.classes.length - R.counters.nativeClasses;
+    const dexMethods = R.counters.methods - R.counters.nativeFunctions;
+    const pngN = R.entries.filter(e => e.kind === 'png' && e.status === 'decoded').length;
+    const pcmN = R.entries.filter(e => e.kind === 'pcm' && e.status === 'decoded').length;
+    if (elfN) ev.push(`${elfN} ELF native binar${elfN === 1 ? 'y' : 'ies'} symbolised${R.counters.nativeFunctions ? ` and disassembled into ${R.counters.nativeFunctions} AArch64 functions` : ''}`);
     if (jsN) ev.push(`${jsN} JavaScript payload source${jsN === 1 ? '' : 's'} pretty-printed for reading`);
     if (shellN) ev.push(`${shellN} shell script${shellN === 1 ? '' : 's'} kept verbatim as readable files`);
-    if (R.classes.length) ev.push(`${R.classes.length} DEX classes / ${R.counters.methods} methods decompiled to Java`);
+    if (pngN) ev.push(`${pngN} PNG image${pngN === 1 ? '' : 's'} decoded (dimensions, chunks, CRCs, inflated size)`);
+    if (pcmN) ev.push(`${pcmN} PCM audio blob${pcmN === 1 ? '' : 's'} analysed (samples, peak, RMS, envelope)`);
+    if (R.counters.nativeClasses) ev.push(`${R.counters.nativeClasses} native image${R.counters.nativeClasses === 1 ? '' : 's'} indexed as ${R.counters.nativeFunctions} functions`);
+    if (dexClasses) ev.push(`${dexClasses} DEX classes / ${dexMethods} methods decompiled to Java`);
     R.engine.evidence = ev;
     if (R.engine.counts) {
       R.engine.counts.nativeLibs = elfN;
@@ -896,6 +1030,10 @@ function unobfuscate(req) {
       readable: summary.counts.readableSources,
       classes: summary.counts.classes,
       methods: summary.counts.methods,
+      dexClasses: summary.counts.dexClasses,
+      dexMethods: summary.counts.dexMethods,
+      nativeClasses: summary.counts.nativeClasses,
+      nativeFunctions: summary.counts.nativeFunctions,
       bytesIn: R.counters.totalBytesIn,
       bytesOut: R.counters.totalBytesOut,
       durationMs: summary.durationMs,
@@ -1100,6 +1238,18 @@ function readLines(outDir, rel, opts) {
   };
 }
 
+/**
+ * Read a slice of lines from any readable output: static files from disk and
+ * on-demand native disassembly listings from the live native registry.
+ */
+async function readLinesAsync(outDir, rel, opts) {
+  let full;
+  try { full = resolveInside(outDir, rel); } catch (e) { return { ok: false, error: e.message }; }
+  if (fs.existsSync(full)) return readLines(outDir, rel, opts);
+  if (arm64.isVirtualRel(rel)) return arm64.readNativeLines(outDir, rel, opts);
+  return readLines(outDir, rel, opts);
+}
+
 /** Search generated readable outputs for a literal substring (case-insensitive). */
 function searchOutputs(outDir, query, opts) {
   const o = opts || {};
@@ -1166,6 +1316,6 @@ function readObfFile(filePath, opts) {
 }
 
 module.exports = {
-  unobfuscate, obfuscate, readLines, searchOutputs, readObfFile,
+  unobfuscate, obfuscate, readLines, readLinesAsync, searchOutputs, readObfFile,
   PROFILES, detectEngine, looksObfuscatedJs,
 };

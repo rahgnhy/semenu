@@ -3,7 +3,7 @@
 A compact liquid-glass utility console for Windows. Animated glass background,
 five workspaces, real measurements.
 
-![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.6-a78bfa)
+![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.7-a78bfa)
 
 ---
 
@@ -15,7 +15,7 @@ SE-MENU is a small floating glass window with five workspaces:
 |---|---|
 | **OpenCode Reset Tokens** | launches the OpenCode Infinite launcher and resets its token state |
 | **Il2CppDumper** | IL2CPP metadata decrypt and repair, Il2CppDumper run, generic decode for non-IL2CPP APKs, dump index and search, naming analysis, run log |
-| **Unobf** | deobfuscates and decompiles APK, DEX, JS, Lua, JSON, XML, ELF, .NET and scripts into separate readable files with a class/method explorer, chunked code viewer and literal search |
+| **Unobf** | deobfuscates and decompiles APK, DEX, JS, Lua, JSON, XML, ELF (including annotated AArch64 disassembly), .NET, scripts, PNG and PCM audio into separate readable files with a class/method explorer, chunked code viewer and literal search |
 | **Obf** | AST-level JavaScript obfuscation (light / medium / strong, sandbox-verified), Lua identifier renaming, and a self-decoding SMOB vault for every other file type |
 | **Settings** | Background animation picker with live previews, speed/intensity/blur/brightness/opacity/quality controls · UI scale, glass transparency and blur, accent colour, compact mode · updates and about |
 
@@ -35,8 +35,8 @@ npm run dist       # build the installer and portable executable
 
 Pre-built binaries live in `dist/`:
 
-- `semenu-v1.0.6-Setup.exe` - NSIS installer
-- `semenu-v1.0.6.exe` - single-file portable build
+- `semenu-v1.0.7-Setup.exe` - NSIS installer
+- `semenu-v1.0.7.exe` - single-file portable build
 
 ## Background animations
 
@@ -113,15 +113,36 @@ are never modified and decoded code is never executed.
   interpreter, switch-state deflatten, dead-code and decoder removal, readable
   renaming).
 - Lua is indented with constant `..` chains folded; JSON is pretty-printed;
-  ELF binaries get section and symbol listings; .NET assemblies get a type and
-  method listing; shell scripts and text stay verbatim.
+  .NET assemblies get a type and method listing; shell scripts and text stay
+  verbatim.
+- AArch64 ELF binaries get section and symbol listings **plus a full native
+  disassembly** of `.text` and `.plt` (capstone engine, 4-byte word per line,
+  `.word` placeholders where bytes are data). Functions come from defined
+  `FUNC` symbols and `.eh_frame_hdr` FDEs, so stripped/local functions are
+  listed as `sub_<addr>`; sizes run to the next function. PLT stubs are mapped
+  to import names through `.rela.plt` + `.plt`; `b`/`bl`/`b.cond`/`cbz`/`tbz`
+  targets, `adr` and `adrp`+`add`/`ldr` address pairs are annotated inline with
+  function names, `<func+0xoff>`, PLT imports, GOT imports and string literals
+  from `.rodata`/`.data`. `.text` up to 4 MB is written as one static
+  `native/<name>.asm.txt`; larger images (for example a 74 MB `.text`) are
+  indexed and rendered on demand — line N maps directly to the N-th word of the
+  image — with the complete function/PLT list in `native/<name>.functions.txt`.
+  Each native binary also appears in the Classes tab as a pseudo-class whose
+  functions jump to their listing lines (filter matches function names; lists
+  are capped with a note pointing at the full index).
+- PNG images decode to a readable info file (IHDR dimensions, bit depth, colour
+  type, chunk table with CRCs, embedded text, inflated IDAT size checked against
+  the scanline layout). Headerless `.pcm` audio is analysed as 16-bit LE mono:
+  sample count, peak, RMS, DC mean, clipping, zero crossings and a 64-slice
+  amplitude envelope (duration/pitch at 44.1/48 kHz are labelled as what-if).
 - Unknown binaries report printable strings where available; media/binary blobs
   are listed as such. Every entry, source, class and method carries real counts,
   and decoders that cannot read a section say so in the report.
 - The output section has Sources, Classes (expandable method lists that jump to
   source lines), Entries and Hits (literal search across every decoded file)
   tabs, a chunked line-numbered viewer with load-more, copy, open folder and
-  zip-all.
+  zip-all. On-demand native listings are generated when viewed in the same app
+  session and are not stored on disk.
 
 **Obf** protects a file:
 
@@ -158,6 +179,8 @@ src/
       zip.js         pure-Node ZIP reader
       detect.js      magic/format detection and text-language scoring
       elf.js         ELF header, sections and symbol listings
+      arm64.js       AArch64 disassembler (capstone), functions, PLT imports, annotations
+      media.js       PNG info decoder and raw PCM analyser
       axml.js        binary AndroidManifest.xml decoder
       arsc.js        Android resource table decoder (string pools + resources)
       dex.js         DEX parser and Dalvik disassembler

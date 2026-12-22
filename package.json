@@ -1,7 +1,7 @@
 {
   "name": "se-menu",
   "productName": "SE-MENU",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "SE-MENU — a compact liquid-glass utility console for Windows.",
   "main": "src/main/main.js",
   "author": "sside",
@@ -28,6 +28,7 @@
     "@fontsource/jetbrains-mono": "^5.1.0",
     "acorn": "^8.19.2",
     "astring": "^1.9.0",
+    "capstone-wasm": "^1.0.3",
     "onnxruntime-web": "^1.31.1"
   }
 }

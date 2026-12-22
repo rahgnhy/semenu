@@ -58,7 +58,7 @@ function runJs(code) {
   return logs.join('\n');
 }
 
-const main = (async () => {
+const main = async () => {
   const work = tmpDir('semenu-obf-test-');
   const createdOut = [];
   try {
@@ -118,7 +118,7 @@ const main = (async () => {
           check('strong: strings encoded', r.metrics.stringsEncoded > 0, r.metrics.stringsEncoded);
           check('strong: flattened functions', r.metrics.flattenedFunctions > 0, r.metrics.flattenedFunctions);
           check('strong: opaque branches', r.metrics.opaqueBranches > 0, r.metrics.opaqueBranches);
-          const un = obf.unobfuscate({ filePath: r.outPath });
+          const un = await obf.unobfuscate({ filePath: r.outPath });
           createdOut.push(un.outDir);
           check('UNOBF of strong JS: ok', un.ok, un.error || (un.errors || []).join('; '));
           check('UNOBF of strong JS: no errors', (un.errors || []).length === 0, (un.errors || []).join('; '));
@@ -157,7 +157,7 @@ const main = (async () => {
         'print(add(2, 3))',
         '',
       ].join('\n'));
-      const un = obf.unobfuscate({ filePath: luaPath });
+      const un = await obf.unobfuscate({ filePath: luaPath });
       createdOut.push(un.outDir);
       check('UNOBF lua: ok', un.ok);
       const src = un.sources.find(s => s.language === 'lua');
@@ -208,7 +208,7 @@ const main = (async () => {
         check('OBF binary: stub is JS and carries no plaintext payload', /SMOB/.test(stub) && stub.length < 400000, stub.length);
         const rd = obf.readObfFile(r.outPath, { maxLines: 8 });
         check('OBF binary: vault preview readable', rd.ok && rd.lines.some(l => /SMOB/.test(l.text)), rd.lines && rd.lines[0] && rd.lines[0].text);
-        const un = obf.unobfuscate({ filePath: r.outPath });
+        const un = await obf.unobfuscate({ filePath: r.outPath });
         createdOut.push(un.outDir);
         check('UNOBF vault (.obf): ok', un.ok, un.error);
         check('UNOBF vault (.obf): describes vault decode', (un.entries || []).some(e => /SMOB vault decoded/.test(e.note || '')), JSON.stringify((un.entries || []).map(e => e.note).slice(0, 3)));
@@ -223,16 +223,19 @@ const main = (async () => {
     } else {
       const before = sha256File(gilla);
       const t0 = Date.now();
-      const r = obf.unobfuscate({ filePath: gilla });
+      const r = await obf.unobfuscate({ filePath: gilla });
       const ms = Date.now() - t0;
       createdOut.push(r.outDir);
       check('Gilla UNOBF: ok', r.ok, r.error);
       check('Gilla UNOBF: zero errors', r.errors.length === 0, r.errors.join('; '));
       check('Gilla UNOBF: source APK untouched', sha256File(gilla) === before);
-      check('Gilla UNOBF: classes = 21', r.classes.length === 21, r.classes.length);
-      check('Gilla UNOBF: methods = 69', r.metrics.methods === 69, r.metrics.methods);
-      check('Gilla UNOBF: all classes have Java files on disk', r.classes.every(c => fs.existsSync(path.join(r.outDir, ...c.rel.split('/')))));
-      check('Gilla UNOBF: all classes have zero method errors', r.classes.every(c => c.methods.every(m => !m.error)), r.classes.flatMap(c => c.methods.filter(m => m.error).map(m => m.signature + ': ' + m.error)).join('; '));
+      const dexClasses = r.classes.filter(c => !c.native);
+      const nativeClasses = r.classes.filter(c => c.native);
+      check('Gilla UNOBF: DEX classes = 21', dexClasses.length === 21, dexClasses.length);
+      check('Gilla UNOBF: DEX methods = 69', dexClasses.reduce((n, c) => n + c.methods.length, 0) === 69, dexClasses.reduce((n, c) => n + c.methods.length, 0));
+      check('Gilla UNOBF: 2 native AArch64 classes (libgillamenu + frida-inject)', nativeClasses.length === 2 && nativeClasses.every(c => /\(AArch64\)$/.test(c.name)), nativeClasses.map(c => c.name).join(','));
+      check('Gilla UNOBF: all DEX classes have Java files on disk', dexClasses.every(c => fs.existsSync(path.join(r.outDir, ...c.rel.split('/')))));
+      check('Gilla UNOBF: all DEX classes have zero method errors', dexClasses.every(c => c.methods.every(m => !m.error)), dexClasses.flatMap(c => c.methods.filter(m => m.error).map(m => m.signature + ': ' + m.error)).join('; '));
       check('Gilla UNOBF: manifest decoded', !!r.manifest && r.manifest.package === 'com.gilla.launcher' && r.manifest.versionName === '2.2' && r.manifest.versionCode === '14', JSON.stringify(r.manifest));
       check('Gilla UNOBF: engine detected', !!r.engine && /injected payload/.test(r.engine.name), r.engine && r.engine.name);
       const rels = r.sources.map(s => s.rel);
@@ -276,6 +279,57 @@ const main = (async () => {
         const sym = fs.readFileSync(path.join(r.outDir, ...elf.rel.split('/')), 'utf8');
         check('Gilla UNOBF: symbol file lists real symbols', /# defined symbols/.test(sym) && /(T|t|W|w) /.test(sym) && /ELF 64-bit LE.*AArch64/.test(sym), sym.split('\n')[1]);
       }
+      // native AArch64 disassembly
+      const libEntry = r.entries.find(e => /libgillamenu.*\.so$/.test(e.path));
+      const fridaEntry = r.entries.find(e => /\/frida-inject$/.test(e.path));
+      check('Gilla UNOBF: both ELF entries marked disassembled', !!libEntry && libEntry.status === 'disassembled' && !!fridaEntry && fridaEntry.status === 'disassembled', `${libEntry && libEntry.status} / ${fridaEntry && fridaEntry.status}`);
+      check('Gilla UNOBF: native function counts match measurement', libEntry && libEntry.native && libEntry.native.functions === 4579 && fridaEntry && fridaEntry.native && fridaEntry.native.functions === 56220, `${libEntry && libEntry.native && libEntry.native.functions} / ${fridaEntry && fridaEntry.native && fridaEntry.native.functions}`);
+      const libAsmRel = (libEntry && libEntry.asm) || '';
+      const libAsmPath = path.join(r.outDir, ...libAsmRel.split('/'));
+      check('Gilla UNOBF: libgillamenu static asm listing written', !!libAsmRel && fs.existsSync(libAsmPath) && fs.statSync(libAsmPath).size > 5000000, libAsmRel + ' ' + (fs.existsSync(libAsmPath) ? fs.statSync(libAsmPath).size : 0));
+      if (libAsmRel && fs.existsSync(libAsmPath)) {
+        const asm = fs.readFileSync(libAsmPath, 'utf8');
+        const asmLines = asm.split('\n');
+        check('Gilla UNOBF: asm header declares layout + counts', /^; Native AArch64 disassembly/.test(asm) && asmLines[1].includes('.text 808,520 bytes') && asmLines[2].includes('4,579 (2,338 from symbols, 2,241 from .eh_frame)') && asmLines[2].includes('PLT imports 363'), asmLines.slice(0, 3).join(' | '));
+        check('Gilla UNOBF: asm first instruction line is .text start', asmLines[6] && asmLines[6].startsWith('0000000000062a90  hint    #0x22') && asmLines[6].includes('<__on_dlclose>'), asmLines[6]);
+        check('Gilla UNOBF: asm instructions decoded (stp/paciasp/movi present)', / stp\s+x29, x30/.test(asm) && / paciasp/.test(asm) && / movi\s+v0\.2d/.test(asm));
+        check('Gilla UNOBF: asm annotated with PLT imports', /-> __cxa_finalize \(plt\)/.test(asm) && /-> _ZdlPv \(plt\)/.test(asm));
+        check('Gilla UNOBF: asm annotated with string literals', /; "xrGetSystemProperties"/.test(asm) && /; "xrCreateSession"/.test(asm));
+        check('Gilla UNOBF: asm has one word per line and ends in .plt stubs', asmLines.length === 203597 && /br      x17/.test(asm.slice(-40000)) && /import getpid/.test(asm.slice(-40000)));
+        const fnRel = libEntry && libEntry.functionsIndex;
+        const fnTxt = fnRel ? fs.readFileSync(path.join(r.outDir, ...fnRel.split('/')), 'utf8') : '';
+        check('Gilla UNOBF: libgillamenu function index has 4579 entries + PLT list', (fnTxt.match(/^[0-9a-f]{16}  /gm) || []).length === 4579 + 363 && fnTxt.includes('__on_dlclose') && fnTxt.includes('__cxa_finalize'), fnTxt.split('\n').slice(0, 4).join(' | '));
+      }
+      const fridaRel = (fridaEntry && fridaEntry.asm) || '';
+      const fridaSrc = r.sources.find(s => s.rel === fridaRel);
+      check('Gilla UNOBF: frida-inject listing is on-demand (not materialised)', !!fridaSrc && fridaSrc.onDemand === true && fridaSrc.lines === 18585090 && !fs.existsSync(path.join(r.outDir, ...fridaRel.split('/'))), fridaSrc && `${fridaSrc.lines} lines, ${fridaSrc.bytes} B`);
+      if (fridaSrc) {
+        const virtHead = await obf.readLinesAsync(r.outDir, fridaRel, { startLine: 1, maxLines: 20 });
+        check('Gilla UNOBF: on-demand read returns header + decoded .text', virtHead.ok && virtHead.lines[6].text.startsWith('0000000000917f80  hint    #0x24') && virtHead.lines[7].text.includes('mov     x29, #0') && virtHead.lines[14].text.includes('<sub_917fa0>'), virtHead.lines[6] && virtHead.lines[6].text);
+        const virtDeep = await obf.readLinesAsync(r.outDir, fridaRel, { startLine: 10000000, maxLines: 12 });
+        check('Gilla UNOBF: on-demand deep slice decodes real instructions', virtDeep.ok && virtDeep.lines.length === 12 && virtDeep.lines.every(l => /^[0-9a-f]{16}  /.test(l.text)) && virtDeep.lines[0].text.startsWith((0x917f80 + 9999993 * 4).toString(16).padStart(16, '0')), virtDeep.lines[0] && virtDeep.lines[0].text);
+        const virtEnd = await obf.readLinesAsync(r.outDir, fridaRel, { startLine: 18585080, maxLines: 50 });
+        check('Gilla UNOBF: on-demand read clamps at listing end', virtEnd.ok && virtEnd.endLine === 18585090 && virtEnd.hasMore === false && virtEnd.lines.length === 11, `${virtEnd.startLine}-${virtEnd.endLine} hasMore=${virtEnd.hasMore}`);
+        const fnSrc = r.sources.find(s => s.rel.includes('frida-inject.functions.txt'));
+        check('Gilla UNOBF: frida function index lists 56220 eh_frame functions', !!fnSrc && fnSrc.lines === 4 + 56220 + 1 + 1 + 283, fnSrc && fnSrc.lines);
+      }
+      // PNG + PCM readable output
+      const pngEntries = r.entries.filter(e => e.kind === 'png');
+      check('Gilla UNOBF: all 5 PNGs decoded', pngEntries.length === 5 && pngEntries.every(e => e.status === 'decoded' && e.readable && fs.existsSync(path.join(r.outDir, ...e.readable.split('/')))), pngEntries.map(e => e.status).join(','));
+      const mdpi = pngEntries.find(e => /mipmap-mdpi/.test(e.path));
+      if (mdpi) {
+        const t = fs.readFileSync(path.join(r.outDir, ...mdpi.readable.split('/')), 'utf8');
+        check('Gilla UNOBF: PNG info has dimensions, chunks, CRC and inflate match', /48 x 48 px, bit depth 8, color type 6 \(RGBA\)/.test(t) && /3 chunks/.test(t) && /IHDR  ok/.test(t) && /IDAT  ok/.test(t) && /expected 9264 bytes .* match/.test(t), t.split('\n')[2]);
+      }
+      const pcmEntries = r.entries.filter(e => e.kind === 'pcm');
+      check('Gilla UNOBF: all 4 PCMs analysed', pcmEntries.length === 4 && pcmEntries.every(e => e.status === 'decoded' && e.readable && fs.existsSync(path.join(r.outDir, ...e.readable.split('/')))), pcmEntries.map(e => e.status).join(','));
+      const appear = pcmEntries.find(e => /ui_appear\.pcm$/.test(e.path));
+      if (appear) {
+        const t = fs.readFileSync(path.join(r.outDir, ...appear.readable.split('/')), 'utf8');
+        check('Gilla UNOBF: PCM analysis has sample count, peak, RMS and envelope', /37375 \(16-bit LE mono\)/.test(t) && /peak: 6923\/32768/.test(t) && /RMS: 0\.035 FS/.test(t) && /amplitude envelope \(64 slices/.test(t) && /\|[\s.:\-=+*#%@]{64}\|/.test(t), t.split('\n')[2]);
+      }
+      const unreadable = r.entries.filter(e => e.status !== 'container' && !e.readable);
+      check('Gilla UNOBF: every Gilla entry has a readable output', unreadable.length === 0 && r.entries.length === 25, unreadable.map(e => e.path + ':' + e.status).join(',') || `${r.entries.length} entries`);
       check('Gilla UNOBF: report.md and report.json exist', fs.existsSync(path.join(r.outDir, 'report.md')) && fs.existsSync(path.join(r.outDir, 'report.json')));
       // class spot checks
       const boot = r.classes.find(c => /BootReceiver$/.test(c.name));
@@ -311,7 +365,7 @@ const main = (async () => {
     if (tira) {
       section('Large real APK: ' + path.basename(tira));
       const t0 = Date.now();
-      const r = obf.unobfuscate({ filePath: tira });
+      const r = await obf.unobfuscate({ filePath: tira });
       const ms = Date.now() - t0;
       createdOut.push(r.outDir);
       check('Large APK: ok', r.ok, r.error);
@@ -335,7 +389,7 @@ const main = (async () => {
     const gorilla = findApk(['test gorilla tag horror by sside.apk']);
     if (gorilla) {
       section('Real APK: ' + path.basename(gorilla));
-      const r = obf.unobfuscate({ filePath: gorilla });
+      const r = await obf.unobfuscate({ filePath: gorilla });
       createdOut.push(r.outDir);
       check('Gorilla APK: ok', r.ok, r.error);
       check('Gorilla APK: zero errors', r.errors.length === 0, (r.errors || []).slice(0, 3).join('; '));
@@ -367,6 +421,6 @@ const main = (async () => {
     for (const r of results.filter(x => !x.ok)) console.log('  FAIL ' + r.name + (r.detail ? ' - ' + r.detail : ''));
   }
   process.exit(failed ? 1 : 0);
-})();
+};
 
 main();
