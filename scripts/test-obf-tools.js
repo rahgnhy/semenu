@@ -388,14 +388,28 @@ const main = async () => {
       check('Gilla IL2CPP UNOBF: IL2CPP types ordered at the top of Classes', classes.length >= 18773 && classes.slice(0, 18773).every(c => c.il2cpp === true) && classes[18773] && !classes[18773].il2cpp,
         `${classes.slice(0, 3).map(c => c.name).join(', ')} | first non-IL2CPP: ${classes[18773] && classes[18773].name}`);
       const first = classes[0] || {};
-      check('Gilla IL2CPP UNOBF: first class is a real game class', first.name === 'ApeAvatarDriver' && first.image === 'Assembly-CSharp.dll' && first.line === 110 && first.methodsTotal === 21 && first.methods.length === 21,
-        `${first.name} ${first.image} L${first.line} ${first.methodsTotal}m`);
+      check('Gilla IL2CPP UNOBF: first class is a real game class with decompiled C# body',
+        first.name === 'ApeAvatarDriver' && first.image === 'Assembly-CSharp.dll' && first.dumpLine === 110 && first.decompiled === true &&
+        first.rel === 'il2cpp/source/Assembly-CSharp/ApeAvatarDriver.cs' && first.line === 6 && first.methodsTotal === 21 && first.methods.length === 21 &&
+        first.methods.every(m => m.decompLine > 0),
+        `${first.name} ${first.image} dump L${first.dumpLine} -> ${first.rel}:${first.line} ${first.methodsTotal}m mapped ${(first.methods || []).filter(m => m.decompLine).length}`);
       const contentClass = classes.find(c => c.il2cpp && c.name === 'GillaContent');
-      check('Gilla IL2CPP UNOBF: GillaContent game class indexed', !!contentClass && contentClass.image === 'Assembly-CSharp.dll' && contentClass.line > 9000 && contentClass.methods.length > 0,
-        contentClass && `${contentClass.image} L${contentClass.line} ${contentClass.methods.length}m`);
-      check('Gilla IL2CPP UNOBF: IL2CPP sources prepended in importance order',
-        r.sources.slice(0, 5).map(s => s.rel).join(',') === 'il2cpp/dump.cs,il2cpp/classes-index.txt,il2cpp/report.md,il2cpp/stringliteral.json,il2cpp/types.csv',
-        r.sources.slice(0, 6).map(s => s.rel).join(','));
+      check('Gilla IL2CPP UNOBF: GillaContent game class indexed with decompiled C# body',
+        !!contentClass && contentClass.image === 'Assembly-CSharp.dll' && contentClass.dumpLine > 9000 && contentClass.decompiled === true &&
+        contentClass.rel === 'il2cpp/source/Assembly-CSharp/GillaContent.cs' && contentClass.line < 50 && contentClass.methods.length > 0 &&
+        contentClass.methods.every(m => m.decompLine > 0),
+        contentClass && `${contentClass.image} dump L${contentClass.dumpLine} -> ${contentClass.rel}:${contentClass.line} ${contentClass.methods.length}m`);
+      const srcRels = r.sources.map(s => s.rel);
+      const sourceCount = mm.decompiledSources;
+      check('Gilla IL2CPP UNOBF: decompiled C# sources lead, then source index/log, then dump/index/report/strings/types',
+        sourceCount === 3950 && srcRels.slice(0, sourceCount).every(rel => /^il2cpp\/source\/[^/]+\/.+\.cs$/.test(rel)) &&
+        srcRels.slice(0, sourceCount).includes('il2cpp/source/Assembly-CSharp/ApeAvatarDriver.cs') &&
+        srcRels.slice(sourceCount, sourceCount + 7).join(',') === 'il2cpp/source-index.txt,il2cpp/ilspy.log,il2cpp/dump.cs,il2cpp/classes-index.txt,il2cpp/report.md,il2cpp/stringliteral.json,il2cpp/types.csv',
+        `${sourceCount} .cs; next: ${srcRels.slice(sourceCount, sourceCount + 7).join(',')}`);
+      const undec = classes.find(c => c.il2cpp && !c.decompiled);
+      check('Gilla IL2CPP UNOBF: types without a decompiled body keep their dump.cs fallback line',
+        !!undec && undec.rel === 'il2cpp/dump.cs' && undec.line === undec.dumpLine && undec.dumpLine > 0 && undec.methods.every(m => !m.decompLine),
+        undec && `${undec.name} -> ${undec.rel}:${undec.line}`);
       const dumpPath = path.join(r.outDir, 'il2cpp', 'dump.cs');
       const metaPath = path.join(r.outDir, 'il2cpp', 'global-metadata.decrypted.dat');
       check('Gilla IL2CPP UNOBF: readable outputs written',
@@ -412,12 +426,37 @@ const main = async () => {
       check('Gilla IL2CPP UNOBF: game class readable at its dump line', dumpStart.ok && dumpStart.lines.some(l => l.n === 110 && /public class ApeAvatarDriver/.test(l.text)),
         dumpStart.lines && dumpStart.lines.find(l => l.n === 110) && dumpStart.lines.find(l => l.n === 110).text);
       const firstMethod = first.methods && first.methods[0];
-      const methodChunk = firstMethod ? obf.readLines(r.outDir, 'il2cpp/dump.cs', { startLine: firstMethod.line, maxLines: 1 }) : { ok: false };
-      check('Gilla IL2CPP UNOBF: method line index opens dump.cs', !!firstMethod && methodChunk.ok && methodChunk.lines[0].n === firstMethod.line && methodChunk.lines[0].text.includes('get_BodyYaw'),
-        firstMethod && `L${firstMethod.line}: ${methodChunk.lines && methodChunk.lines[0] && methodChunk.lines[0].text}`);
+      const methodChunk = firstMethod && firstMethod.decompLine ? obf.readLines(r.outDir, first.rel, { startLine: firstMethod.decompLine, maxLines: 1 }) : { ok: false };
+      check('Gilla IL2CPP UNOBF: method line index opens the decompiled C# body', !!firstMethod && firstMethod.decompLine === 163 && methodChunk.ok && /BodyYaw\s*=>/.test(methodChunk.lines[0].text),
+        firstMethod && `L${firstMethod.decompLine}: ${methodChunk.lines && methodChunk.lines[0] && methodChunk.lines[0].text}`);
+      const avatarCs = fs.readFileSync(path.join(r.outDir, 'il2cpp', 'source', 'Assembly-CSharp', 'ApeAvatarDriver.cs'), 'utf8');
+      const colorCs = fs.readFileSync(path.join(r.outDir, 'il2cpp', 'source', 'Assembly-CSharp', 'ApeColor.cs'), 'utf8');
+      check('Gilla IL2CPP UNOBF: decompiled game class files carry real cleaned C# bodies',
+        avatarCs.split('\n')[5].includes('public class ApeAvatarDriver : MonoBehaviour') &&
+        /public float BodyYaw => yaw;/.test(avatarCs) && /void Awake\(\)/.test(avatarCs) &&
+        /public bool SetColorHex\(string hex\)/.test(colorCs) && /ColorUtility\.TryParseHtmlString/.test(colorCs) &&
+        !/NoteDecompilerIssue|\/\/IL_[0-9A-Fa-f]|using Cpp2ILInjected;/.test(avatarCs) &&
+        !/NoteDecompilerIssue|\/\/IL_[0-9A-Fa-f]|using Cpp2ILInjected;/.test(colorCs),
+        `${avatarCs.split('\n')[5]} | ${colorCs.split('\n')[5]}`);
+      const decompInfo = il.decomp || {};
+      const cleanup = decompInfo.cleanup || {};
+      const sourceIndex = fs.existsSync(path.join(r.outDir, 'il2cpp', 'source-index.txt')) ? fs.readFileSync(path.join(r.outDir, 'il2cpp', 'source-index.txt'), 'utf8') : '';
+      const ilspyLogText = fs.existsSync(path.join(r.outDir, 'il2cpp', 'ilspy.log')) ? fs.readFileSync(path.join(r.outDir, 'il2cpp', 'ilspy.log'), 'utf8') : '';
+      check('Gilla IL2CPP UNOBF: Cpp2IL + ILSpy stage mapped types/methods and stripped diagnostics',
+        decompInfo.ok === true && decompInfo.unityVersion === '6000.5.2f1' && decompInfo.mapped && decompInfo.mapped.types === 4518 &&
+        decompInfo.mapped.typeTotal === 18773 && decompInfo.mapped.methods === 31232 && decompInfo.mapped.methodTotal === 133792 &&
+        decompInfo.fileCount === 3950 && decompInfo.lines === 2418828 && decompInfo.skippedFramework === 79 &&
+        decompInfo.cpp2il && decompInfo.cpp2il.ok === true && decompInfo.cpp2il.dlls === 102 &&
+        /38086 \/ 38086/.test(decompInfo.cpp2il.methodSummary || '') && (decompInfo.cpp2il.skippedMethods || []).length === 3 &&
+        cleanup.removedNotes === 417705 && cleanup.inlineNotes === 11 && cleanup.removedIlComments === 554420 && cleanup.removedUsings === 1753 &&
+        /^# IL2CPP decompiled C# source index/.test(sourceIndex) && /Assembly-CSharp\s+ApeAvatarDriver\s+\[il2cpp\/source\/Assembly-CSharp\/ApeAvatarDriver\.cs\]/.test(sourceIndex) &&
+        /^\[partial\] Fusion\.Log\.dll/m.test(ilspyLogText) && /Photon\.Realtime\.dll/.test(ilspyLogText) && /LIV\.LCKCore\.ThirdParty\.MessagePack\.dll/.test(ilspyLogText),
+        JSON.stringify({ ok: decompInfo.ok, unity: decompInfo.unityVersion, mapped: decompInfo.mapped, files: decompInfo.fileCount, cleanup }));
       const idxHead = obf.readLines(r.outDir, 'il2cpp/classes-index.txt', { startLine: 1, maxLines: 140 });
       const idxText = idxHead.ok ? idxHead.lines.map(l => l.text).join('\n') : '';
-      check('Gilla IL2CPP UNOBF: classes index game-first and names GillaContent', idxHead.ok && /ApeAvatarDriver \[1\]/.test(idxText) && /GillaContent \[185\]/.test(idxText) && idxText.indexOf('ApeAvatarDriver') < idxText.indexOf('GillaContent'),
+      check('Gilla IL2CPP UNOBF: classes index game-first, names GillaContent and decompiled C# targets',
+        idxHead.ok && /ApeAvatarDriver \[1\]  C# il2cpp\/source\/Assembly-CSharp\/ApeAvatarDriver\.cs:6/.test(idxText) &&
+        /GillaContent \[185\]  C# il2cpp\/source\/Assembly-CSharp\/GillaContent\.cs:11/.test(idxText) && idxText.indexOf('ApeAvatarDriver') < idxText.indexOf('GillaContent'),
         idxHead.lines && idxHead.lines.slice(5, 7).map(l => l.text.trim()).join(' | '));
       const metaEntry = r.entries.find(e => /global-metadata\.dat$/.test(e.path)) || {};
       check('Gilla IL2CPP UNOBF: metadata entry reported recovered, not binary',
@@ -433,18 +472,35 @@ const main = async () => {
       check('Gilla IL2CPP UNOBF: unhandled bundles stay honest', mainBundle.status === 'skipped' && contentBundle.status === 'binary' && !mainBundle.readable && !contentBundle.readable,
         `${mainBundle.status} / ${contentBundle.status}`);
       const notes = ((r.engine && r.engine.notes) || []).join('\n');
-      check('Gilla IL2CPP UNOBF: engine notes name limits and unhandled bundles',
-        /IL2CPP game types \(Assembly-CSharp first\)/.test(notes) && /not decompiled method bodies/.test(notes) && /Unhandled Unity content bundles/.test(notes) && /main\.bundle/.test(notes) && /content\.bundle/.test(notes),
+      check('Gilla IL2CPP UNOBF: engine notes cover decompiled C#, cleanup, partial ILSpy results and unhandled bundles',
+        /IL2CPP decompiled C# \(Cpp2IL \+ ILSpy\): 4,518 of 18,773 types and 31,232 of 133,792 methods mapped to 3,950 cleaned \.cs files under il2cpp\/source/.test(notes) &&
+        /Assembly-CSharp decompiled: 387 files/.test(notes) &&
+        /100% of methods successfully decompiled \(38086 \/ 38086\)/.test(notes) &&
+        /Cpp2IL scaffolding stripped from decompiled C#: 417,705 NoteDecompilerIssue calls/.test(notes) &&
+        /ILSpy partial decompiles: Fusion\.Log \(exit 70/.test(notes) && /Photon\.Realtime/.test(notes) && /LIV\.LCKCore\.ThirdParty\.MessagePack/.test(notes) &&
+        /IL2CPP game types \(Assembly-CSharp first\) are ordered at the top of Classes/.test(notes) &&
+        /Unhandled Unity content bundles/.test(notes) && /main\.bundle/.test(notes) && /content\.bundle/.test(notes),
         notes.slice(0, 450));
       const reportMd = fs.readFileSync(path.join(r.outDir, 'report.md'), 'utf8');
-      check('Gilla IL2CPP UNOBF: report.md carries IL2CPP recovery section and limits',
-        /## IL2CPP recovery/.test(reportMd) && /gilla-gmw1\+gmw2/.test(reportMd) && /Il2CppDumper: verdict \*\*PASS\*\*/.test(reportMd) && /Unhandled bundle: `Gilla!\/assets\/gilla\/main\.bundle`/.test(reportMd) && /Unhandled bundle: `Gilla!\/assets\/gilla\/content\.bundle`/.test(reportMd) && /not decompiled to C# statements/.test(reportMd),
-        reportMd.split('\n').filter(l => /IL2CPP recovery|Unhandled bundle|verdict/.test(l)).slice(0, 4).join(' | '));
+      check('Gilla IL2CPP UNOBF: report.md carries decompiled C# recovery section and limits',
+        /## IL2CPP recovery/.test(reportMd) && /gilla-gmw1\+gmw2/.test(reportMd) && /Il2CppDumper: verdict \*\*PASS\*\*/.test(reportMd) &&
+        /Decompiled C#: \*\*4,518\/18,773 types\*\* and \*\*31,232\/133,792 methods\*\* mapped to 3,950 cleaned files/.test(reportMd) &&
+        /Cpp2IL: 100% of methods successfully decompiled \(38086 \/ 38086\); 102 DLL output; skipped too-big:/.test(reportMd) &&
+        /Cleanup: 417,705 `NoteDecompilerIssue` calls \(11 inline\), 554,420 `\/\/IL_` comments, 1,753 `using Cpp2ILInjected;`/.test(reportMd) &&
+        /ILSpy partial decompiles: `Fusion\.Log` \(exit 70/.test(reportMd) && /Not decompiled: 79 framework DLLs/.test(reportMd) &&
+        /Limit: Cpp2IL IL recovery leaves unresolved metadata loads/.test(reportMd) &&
+        /Unhandled bundle: `Gilla!\/assets\/gilla\/main\.bundle`/.test(reportMd) && /Unhandled bundle: `Gilla!\/assets\/gilla\/content\.bundle`/.test(reportMd),
+        reportMd.split('\n').filter(l => /IL2CPP recovery|Decompiled C#|Cpp2IL:|ILSpy partial|Unhandled bundle/.test(l)).slice(0, 4).join(' | '));
       const reportJson = JSON.parse(fs.readFileSync(path.join(r.outDir, 'report.json'), 'utf8'));
-      check('Gilla IL2CPP UNOBF: report.json exposes il2cpp summary and class fields',
-        reportJson.il2cpp && reportJson.il2cpp.ok === true && reportJson.summary.il2cpp.ok === true && reportJson.classes[0].il2cpp === true && reportJson.classes[0].line === 110 && reportJson.classes[0].namespace === '',
-        JSON.stringify({ top: reportJson.il2cpp && reportJson.il2cpp.profile && reportJson.il2cpp.profile.id, first: reportJson.classes[0].name }));
-      check('Gilla IL2CPP UNOBF: runtime under 120s', ms < 120000, ms + ' ms');
+      check('Gilla IL2CPP UNOBF: report.json exposes decompiled il2cpp summary and class fields',
+        reportJson.il2cpp && reportJson.il2cpp.ok === true && reportJson.summary.il2cpp.ok === true &&
+        reportJson.il2cpp.decomp && reportJson.il2cpp.decomp.ok === true && reportJson.il2cpp.decomp.mapped.types === 4518 &&
+        reportJson.il2cpp.decomp.cpp2il && /38086 \/ 38086/.test(reportJson.il2cpp.decomp.cpp2il.methodSummary || '') &&
+        reportJson.classes[0].il2cpp === true && reportJson.classes[0].decompiled === true &&
+        reportJson.classes[0].rel === 'il2cpp/source/Assembly-CSharp/ApeAvatarDriver.cs' && reportJson.classes[0].line === 6 &&
+        reportJson.classes[0].dumpRel === 'il2cpp/dump.cs' && reportJson.classes[0].dumpLine === 110 && reportJson.classes[0].namespace === '',
+        JSON.stringify({ top: reportJson.il2cpp && reportJson.il2cpp.profile && reportJson.il2cpp.profile.id, first: reportJson.classes[0].name, firstRel: reportJson.classes[0].rel, firstLine: reportJson.classes[0].line }));
+      check('Gilla IL2CPP UNOBF: runtime under 180s (decrypt+dump+analysis+Cpp2IL+ILSpy)', ms < 180000, ms + ' ms');
       console.log(`  Gilla.apk: ${r.metrics.readable} readable, ${r.metrics.il2cppClasses} IL2CPP + ${r.metrics.dexClasses} DEX + ${r.metrics.nativeClasses} native classes, ${il.timings && il.timings.total} ms IL2CPP pipeline, ${ms} ms total`);
     }
 

@@ -23,6 +23,10 @@ const { isGmw1Wrapper, recoverGmwMetadata } = require('./il2cpp-gmw');
 const { validateMetadata, repairMetadata } = require('./il2cpp-metadata');
 const { analyse: analyseDump, writeReports } = require('./il2cpp-report');
 const { parseDump, fqName } = require('./il2cpp-dump-index');
+const {
+  findDecompilerTools, detectUnityVersion, startCpp2il, runIlspyStage,
+  decodeCsIdent, methodLineFor,
+} = require('./il2cpp-decomp');
 
 const GENERATED_RE = /^<Module>$|^<|\.<>|DisplayClass|<.*>d__|AnonymousType|PrivateImplementationDetails/;
 const FRAMEWORK_RE = /^(mscorlib|System(\.|$)|Mono\.|Unity\.|UnityEngine|UnityEditor|netstandard|Microsoft\.|Newtonsoft\.|nunit\.|ExCSS|I18N|Xamarin\.)/i;
@@ -104,6 +108,67 @@ function summariseDecrypt(report) {
   return out;
 }
 
+/**
+ * Compact account of the decompilation stage: what Cpp2IL recovered, what
+ * ILSpy decompiled, what was cleaned, and how many dump types/methods now
+ * point at a decompiled C# line (the rest keep their dump.cs fallback).
+ */
+function summariseDecomp(ilspy, classes, cppResult, unityVersion, error) {
+  const mapped = { types: 0, typeTotal: 0, methods: 0, methodTotal: 0, byAssembly: {} };
+  for (const c of classes || []) {
+    if (!c.il2cpp) continue;
+    mapped.typeTotal++;
+    if (c.decompiled) {
+      mapped.types++;
+      mapped.byAssembly[c.decompAsm] = (mapped.byAssembly[c.decompAsm] || 0) + 1;
+    }
+    for (const m of c.methods || []) {
+      mapped.methodTotal++;
+      if (m.decompLine) mapped.methods++;
+    }
+  }
+  const out = {
+    ok: !!ilspy,
+    error: ilspy ? null : (error || null),
+    unityVersion: unityVersion || null,
+    mapped,
+  };
+  if (cppResult) {
+    out.cpp2il = {
+      ok: !!cppResult.ok,
+      error: cppResult.ok ? null : (cppResult.error || null),
+      version: cppResult.version || '',
+      metadataVersion: cppResult.metadataVersion || '',
+      methodSummary: cppResult.methodSummary || '',
+      skippedMethods: cppResult.skippedMethods || [],
+      dlls: (cppResult.dlls || []).length,
+      dllBytes: (cppResult.dlls || []).reduce((n, d) => n + (d.bytes || 0), 0),
+      exitCode: cppResult.exitCode,
+      ms: cppResult.ms || 0,
+      timedOut: !!cppResult.timedOut,
+    };
+  }
+  if (ilspy) {
+    const s = ilspy.summary;
+    out.ms = s.ms;
+    out.ilspyMs = s.ilspyMs;
+    out.workers = s.workers;
+    out.sourceRoot = s.sourceRoot;
+    out.fileCount = s.fileCount;
+    out.lines = s.lines;
+    out.bytes = s.bytes;
+    out.assemblies = s.assemblies;
+    out.failures = s.failures;
+    out.skippedFramework = s.skippedFramework;
+    out.cleanup = s.cleanup;
+    out.ambiguousTypes = s.ambiguousTypes;
+    out.indexedTypeNames = s.indexedTypeNames;
+    out.sourceIndex = s.sourceIndex;
+    out.log = s.log;
+  }
+  return out;
+}
+
 function imageTables(index) {
   if (!index.images || !index.images.length) return [{ index: 0, name: 'image0', typeStart: 0 }];
   return index.images.slice().sort((a, b) => (a.typeStart - b.typeStart) || (a.index - b.index));
@@ -134,15 +199,23 @@ function assemblyRank(image) {
  * Turn a parsed dump into Unobf class records ordered by importance:
  * Assembly-CSharp game types first, then other app/third-party assemblies,
  * Unity and system assemblies; compiler-generated helpers last within each
- * assembly. Every IL2CPP type and method stays addressable.
+ * assembly. When Cpp2IL+ILSpy output exists, each class and method points at
+ * its cleaned decompiled C# line; anything without a decompiled body keeps
+ * its dump.cs line as the fallback target.
  */
-function buildIl2cppClasses(index, dumpRel) {
+function buildIl2cppClasses(index, dumpRel, decomp) {
   const images = imageTables(index);
   const methodsByType = new Map();
   for (const m of index.methods) {
     if (!methodsByType.has(m.type)) methodsByType.set(m.type, []);
-    methodsByType.get(m.type).push({ name: m.name, signature: m.signature, line: m.line });
+    methodsByType.get(m.type).push(m);
   }
+  const types = decomp && decomp.types ? decomp.types : null;
+  const decompOf = t => {
+    if (!types) return null;
+    const fq = fqName(t);
+    return types.get(fq) || types.get(decodeCsIdent(fq)) || null;
+  };
   const rows = [];
   for (let slot = 0; slot < index.types.length; slot++) {
     const t = index.types[slot];
@@ -159,9 +232,15 @@ function buildIl2cppClasses(index, dumpRel) {
   const classes = [];
   for (const row of rows) {
     const t = row.t;
-    const methods = methodsByType.get(row.slot) || [];
-    const line = t.lineStart || 1;
-    const endLine = t.lineEnd || line;
+    const dumpMethods = methodsByType.get(row.slot) || (t.typeDefIndex >= 0 ? methodsByType.get(t.typeDefIndex) : null) || [];
+    const dumpLine = t.lineStart || 1;
+    const dumpEndLine = t.lineEnd || dumpLine;
+    const dt = decompOf(t);
+    const methods = dumpMethods.map(m => {
+      const rec = { name: m.name, signature: m.signature, line: m.line, decompLine: 0 };
+      if (dt) rec.decompLine = methodLineFor(dt, m) || 0;
+      return rec;
+    });
     classes.push({
       descriptor: `il2cpp:${t.typeDefIndex >= 0 ? t.typeDefIndex : 'slot' + row.slot}:${row.slot}`,
       name: fqName(t),
@@ -173,10 +252,15 @@ function buildIl2cppClasses(index, dumpRel) {
       imageIndex: row.image.index,
       typeDefIndex: t.typeDefIndex,
       sourceFile: row.image.name,
-      rel: dumpRel,
-      line,
-      lineEnd: endLine,
-      lines: endLine - line + 1,
+      rel: dt ? dt.rel : dumpRel,
+      line: dt ? dt.line : dumpLine,
+      lineEnd: dt ? dt.endLine : dumpEndLine,
+      lines: dt ? Math.max(1, dt.endLine - dt.line + 1) : Math.max(1, dumpEndLine - dumpLine + 1),
+      dumpRel,
+      dumpLine,
+      dumpLineEnd: dumpEndLine,
+      decompiled: !!dt,
+      decompAsm: dt ? dt.asm : '',
       fieldCount: t.fieldCount || 0,
       propertyCount: t.propertyCount || 0,
       eventCount: t.eventCount || 0,
@@ -190,13 +274,22 @@ function buildIl2cppClasses(index, dumpRel) {
 
 function renderClassesIndex(classes, meta) {
   const out = [];
+  const n = v => Number(v || 0).toLocaleString('en-US');
   out.push(`# IL2CPP type index — ${meta.title || 'dump.cs'}`);
   out.push(`# profile: ${meta.profileId || 'stock'} · ${(meta.types || classes.length).toLocaleString('en-US')} types · ${(meta.methods || 0).toLocaleString('en-US')} methods · ${(meta.fields || 0).toLocaleString('en-US')} fields · ${meta.images || 0} images`);
+  if (meta.decomp && meta.decomp.ok) {
+    const m = meta.decomp.mapped;
+    out.push(`# decompiled C#: ${n(m.types)}/${n(m.typeTotal)} types and ${n(m.methods)}/${n(m.methodTotal)} methods mapped to ${meta.decomp.sourceRoot} (${n(meta.decomp.fileCount)} files, ${n(meta.decomp.lines)} lines) — each row ends with the cleaned C# file and line`);
+  } else if (meta.decomp && meta.decomp.error) {
+    out.push(`# decompiled C#: not available (${meta.decomp.error}) — rows fall back to dump.cs lines`);
+  }
   out.push('# order: Assembly-CSharp classes first, then other app/third-party assemblies, Unity, system; compiler-generated types last within each assembly');
-  out.push('# dump line · kind · methods · fields · image · type [TypeDefIndex]');
+  out.push('# dump line · kind · methods · fields · image · type [TypeDefIndex] · decompiled C# file:line');
   out.push('');
   for (const c of classes) {
-    out.push(`${String(c.line).padStart(7)}  ${String(c.kind).padEnd(9)} ${String(c.methodsTotal).padStart(5)}m ${String(c.fieldCount).padStart(5)}f  ${String(c.image).padEnd(42)} ${c.name} [${c.typeDefIndex}]`);
+    const dumpLine = c.dumpLine != null ? c.dumpLine : c.line;
+    const target = c.decompiled ? `  C# ${c.rel}:${c.line}` : '';
+    out.push(`${String(dumpLine).padStart(7)}  ${String(c.kind).padEnd(9)} ${String(c.methodsTotal).padStart(5)}m ${String(c.fieldCount).padStart(5)}f  ${String(c.image).padEnd(42)} ${c.name} [${c.typeDefIndex}]${target}`);
   }
   return out.join('\n') + '\n';
 }
@@ -219,7 +312,7 @@ async function recoverIl2cpp(opts) {
   const relDir = o.relDir || 'il2cpp';
   const targetDir = path.join(o.outDir, ...relDir.split('/'));
   const started = Date.now();
-  const timings = { total: 0, decrypt: 0, dumper: 0, analysis: 0, index: 0, write: 0 };
+  const timings = { total: 0, decrypt: 0, dumper: 0, analysis: 0, index: 0, decompile: 0, cpp2il: 0, ilspy: 0, write: 0 };
   let workRoot = '';
   let stage = 'setup';
   let decryptReport = null;
@@ -287,12 +380,33 @@ async function recoverIl2cpp(opts) {
 
     stage = 'dumper';
     td = Date.now();
+    /* Cpp2IL + ILSpy are optional bundled tools. When present they run from
+       the same decrypted metadata so both the dump and the decompiled C# come
+       from identical bytes; Cpp2IL overlaps Il2CppDumper and the cross-check. */
+    const tools = findDecompilerTools();
+    const unityVersion = tools.cpp2il && tools.ilspy ? detectUnityVersion(libBuf, currentMeta) : null;
+    const canDecompile = !!(tools.cpp2il && tools.ilspy && unityVersion);
+    let cpp = null;
+    if (canDecompile) {
+      cpp = startCpp2il({
+        exe: tools.cpp2il,
+        libPath,
+        metaPath: metaToUse,
+        unityVersion,
+        outDir: path.join(workRoot, 'cpp2il', 'dlls'),
+        timeoutMs: o.timeoutMs ? Math.max(o.timeoutMs, 2 * 60 * 1000) : 10 * 60 * 1000,
+      });
+    }
     const r = await spawnDumper({ exe, cwd: toolDir, libPath, metaPath: metaToUse, outDir: dumpDir, timeoutMs: o.timeoutMs });
     timings.dumper = Date.now() - td;
     const dumperLog = `${r.stdout || ''}${r.stderr || ''}${r.error ? '\nspawn error: ' + r.error.message : ''}`;
     try { fs.writeFileSync(path.join(dumpDir, 'il2cppdumper.log'), dumperLog); } catch (e) { /* noop */ }
     const dumpPath = path.join(dumpDir, 'dump.cs');
     if (!fs.existsSync(dumpPath)) {
+      if (cpp) {
+        cpp.cancel();
+        try { await cpp.promise; } catch (e) { /* cancelled by the failed dump */ }
+      }
       return {
         ok: false, stage: 'dumper',
         error: 'Il2CppDumper did not produce dump.cs. ' + (dumperLog || '').slice(-600),
@@ -309,20 +423,27 @@ async function recoverIl2cpp(opts) {
     let analysis = null;
     let analysisError = null;
     td = Date.now();
-    try {
-      analysis = await analyseDump({
-        metaPath: metaToUse,
-        dumpPath,
-        libPath,
-        registrationVa,
-        cacheDir: path.join(workRoot, 'cache'),
-        preRepair: repairReport ? { before: metaBefore, repair: repairReport } : undefined,
-        decrypt: decryptReport,
-      });
-      writeReports(analysis.report, dumpDir, { index: analysis.index, roleMap: analysis.roleMap });
-    } catch (e) {
-      analysisError = e.message;
+    const analysisPromise = analyseDump({
+      metaPath: metaToUse,
+      dumpPath,
+      libPath,
+      registrationVa,
+      cacheDir: path.join(workRoot, 'cache'),
+      preRepair: repairReport ? { before: metaBefore, repair: repairReport } : undefined,
+      decrypt: decryptReport,
+    }).then(a => {
+      try { writeReports(a.report, dumpDir, { index: a.index, roleMap: a.roleMap }); }
+      catch (e) { return { analysis: a, error: 'writeReports: ' + e.message }; }
+      return { analysis: a, error: null };
+    }).catch(e => ({ analysis: null, error: e.message }));
+    let cppResult = null;
+    if (cpp) {
+      try { cppResult = await cpp.promise; } catch (e) { cppResult = { ok: false, error: e.message, dlls: [], ms: 0 }; }
+      timings.cpp2il = cppResult.ms || 0;
     }
+    const analysisResult = await analysisPromise;
+    analysis = analysisResult.analysis;
+    if (analysisResult.error) analysisError = analysisResult.error;
     timings.analysis = Date.now() - td;
 
     stage = 'index';
@@ -330,14 +451,56 @@ async function recoverIl2cpp(opts) {
     const index = analysis && analysis.index ? analysis.index : await parseDump(dumpPath);
     timings.index = Date.now() - td;
     const dumpRel = relDir + '/dump.cs';
-    const classes = buildIl2cppClasses(index, dumpRel);
     const dumpBytes = fs.statSync(dumpPath).size;
+
+    stage = 'decompile';
+    td = Date.now();
+    let ilspy = null;
+    let decompError = null;
+    if (!canDecompile) {
+      decompError = tools.cpp2il && tools.ilspy
+        ? 'Unity version string not found in libil2cpp.so or metadata'
+        : 'bundled Cpp2IL/ILSpy tools not found';
+    } else if (!cppResult) {
+      decompError = 'Cpp2IL did not produce a result';
+    } else if (!cppResult.ok) {
+      decompError = cppResult.error || 'Cpp2IL failed';
+    } else {
+      try {
+        ilspy = await runIlspyStage({
+          cpp: cppResult,
+          ilspyExe: tools.ilspy,
+          targetDir,
+          relDir,
+          concurrency: 6,
+          timeoutMs: o.timeoutMs ? Math.max(o.timeoutMs, 5 * 60 * 1000) : 5 * 60 * 1000,
+        });
+        if (!ilspy.summary.ok) {
+          decompError = 'ILSpy produced no decompiled C# files';
+          ilspy = null;
+        }
+      } catch (e) {
+        decompError = 'ILSpy stage failed: ' + e.message;
+        ilspy = null;
+        try { fs.rmSync(path.join(targetDir, 'source'), { recursive: true, force: true }); } catch (e2) { /* noop */ }
+        for (const f of ['source-index.txt', 'ilspy.log']) {
+          try { fs.unlinkSync(path.join(targetDir, f)); } catch (e2) { /* noop */ }
+        }
+      }
+      timings.ilspy = ilspy ? ilspy.summary.ms : 0;
+    }
+    timings.decompile = Date.now() - td;
+
+    const classes = buildIl2cppClasses(index, dumpRel, ilspy);
+    const decomp = summariseDecomp(ilspy, classes, cppResult, unityVersion, decompError);
     const summary = {
       ok: true,
       dir: relDir,
       profile: decryptReport && decryptReport.profile ? decryptReport.profile : { id: 'stock', label: 'stock IL2CPP metadata (no wrapper)' },
       decryptMode: decryptReport ? decryptReport.mode : 'stock',
       decrypt: summariseDecrypt(decryptReport),
+      decomp,
+      sourceFiles: ilspy ? ilspy.files : [],
       counts: {
         types: index.types.length,
         classes: classes.length,
@@ -348,6 +511,12 @@ async function recoverIl2cpp(opts) {
         images: index.images.length,
         lines: index.lines,
         dumpBytes,
+        decompiledTypes: decomp.mapped.types,
+        decompiledTypeTotal: decomp.mapped.typeTotal,
+        mappedMethods: decomp.mapped.methods,
+        sourceFiles: ilspy ? ilspy.summary.fileCount : 0,
+        sourceLines: ilspy ? ilspy.summary.lines : 0,
+        sourceBytes: ilspy ? ilspy.summary.bytes : 0,
       },
       metadata: metaBefore ? {
         version: metaBefore.version,
@@ -389,6 +558,7 @@ async function recoverIl2cpp(opts) {
       methods: summary.counts.methods,
       fields: summary.counts.fields,
       images: summary.counts.images,
+      decomp,
     });
     const indexRel = relDir + '/classes-index.txt';
     fs.writeFileSync(path.join(targetDir, 'classes-index.txt'), indexText, 'utf8');
@@ -401,6 +571,8 @@ async function recoverIl2cpp(opts) {
       types: typesFile,
       stringLiterals: stringsFile,
       metadata: metadataFile,
+      sourceIndex: ilspy ? ilspy.summary.sourceIndex : null,
+      ilspyLog: ilspy ? ilspy.summary.log : null,
     };
     timings.write = Date.now() - td;
     timings.total = Date.now() - started;

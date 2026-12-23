@@ -599,6 +599,7 @@ function fileLineCount(p, fallback) {
 function addIl2cppSources(R, rec) {
   const f = rec.files || {};
   const c = rec.counts || {};
+  const d = rec.decomp || null;
   const pid = (rec.profile && rec.profile.id) || 'stock';
   const n = v => Number(v || 0).toLocaleString('en-US');
   const added = [];
@@ -617,12 +618,38 @@ function addIl2cppSources(R, rec) {
     });
     added.push(rel);
   };
+  /* Cleaned decompiled C# bodies lead the source list, Assembly-CSharp first. */
+  for (const sf of rec.sourceFiles || []) {
+    push({ rel: sf.rel, bytes: sf.bytes }, {
+      title: `${sf.primary} [${sf.asm}]`,
+      language: 'csharp',
+      kind: 'il2cpp-source',
+      lines: sf.lines,
+      note: `${sf.asm} assembly — decompiled C# method bodies (Cpp2IL + ILSpy), diagnostics stripped`,
+    });
+  }
+  if (d && d.ok) {
+    push(f.sourceIndex, {
+      title: 'IL2CPP decompiled C# source index',
+      language: 'text',
+      kind: 'il2cpp-source-index',
+      note: `${n(d.fileCount)} cleaned .cs files, ${n(d.lines)} lines — ${n(d.mapped.types)}/${n(d.mapped.typeTotal)} types and ${n(d.mapped.methods)}/${n(d.mapped.methodTotal)} methods mapped from dump.cs`,
+    });
+    push(f.ilspyLog, {
+      title: 'ILSpy stage log',
+      language: 'text',
+      kind: 'il2cpp-log',
+      note: 'per-assembly decompile status, partial-error diagnostics and mapping notes',
+    });
+  }
   push(f.dump, {
     title: `Il2CppDumper dump.cs [${pid}]`,
     language: 'csharp',
     kind: 'il2cpp-dump',
     lines: c.lines,
-    note: `${n(c.types)} types, ${n(c.methods)} methods, ${n(c.fields)} fields, ${n(c.images)} images - C# signatures with RVAs; IL2CPP method bodies are not decompiled`,
+    note: d && d.ok
+      ? `${n(c.types)} types, ${n(c.methods)} methods, ${n(c.fields)} fields, ${n(c.images)} images — signatures with RVAs; fallback lines for types/methods without a decompiled body`
+      : `${n(c.types)} types, ${n(c.methods)} methods, ${n(c.fields)} fields, ${n(c.images)} images - C# signatures with RVAs; IL2CPP method bodies are not decompiled`,
   });
   push(f.classesIndex, {
     title: 'IL2CPP type index (importance ordered)',
@@ -741,6 +768,7 @@ async function maybeRecoverIl2cpp(R, z, entries, archiveEntry, captured) {
     analysisError: rec.analysisError || null,
     registrationVa: rec.registrationVa,
     decrypt: rec.decrypt || null,
+    decomp: rec.decomp || null,
     files: rec.files || {},
     timings: rec.timings || null,
     sources: addedSources,
@@ -789,8 +817,34 @@ async function maybeRecoverIl2cpp(R, z, entries, archiveEntry, captured) {
   R.engine.evidence.push(`IL2CPP metadata recovered (${profile.id}, ${mode}) -> stock v${metaVersion}: ${fmtN(counts.types)} types, ${fmtN(counts.methods)} methods, ${fmtN(counts.fields)} fields in ${fmtN(counts.images)} images; dump at ${dumpRel}`);
   if (rec.verdict) R.engine.evidence.push(`Il2CppDumper cross-check verdict: ${String(rec.verdict).toUpperCase()}${rec.verdictReasons && rec.verdictReasons.length ? ' (' + rec.verdictReasons.slice(0, 3).join('; ') + ')' : ''}`);
   R.engine.notes = (R.engine.notes || []).filter(n => !/Feed this APK to the Il2CppDumper tab/.test(n));
-  R.engine.notes = R.engine.notes.filter(n => !/IL2CPP game types|IL2CPP method bodies/.test(n));
-  R.engine.notes.push('IL2CPP game types (Assembly-CSharp first) are ordered at the top of Classes and listed in il2cpp/classes-index.txt; dump.cs carries type/method signatures and RVAs, not decompiled method bodies.');
+  R.engine.notes = R.engine.notes.filter(n => !/IL2CPP game types|IL2CPP decompiled C#|IL2CPP method bodies|IL2CPP decompilation/.test(n));
+  const d = rec.decomp || null;
+  if (d && d.ok) {
+    R.engine.notes.push(`IL2CPP decompiled C# (Cpp2IL + ILSpy): ${fmtN(d.mapped.types)} of ${fmtN(d.mapped.typeTotal)} types and ${fmtN(d.mapped.methods)} of ${fmtN(d.mapped.methodTotal)} methods mapped to ${fmtN(d.fileCount)} cleaned .cs files under ${d.sourceRoot} (${fmtN(d.lines)} lines, ${(Number(d.bytes || 0) / 1048576).toFixed(1)} MB). Classes and methods open the cleaned C# line first; dump.cs remains the fallback for the rest (${fmtN(d.skippedFramework)} framework assemblies are dump.cs-only).`);
+    const asmGame = (d.assemblies || []).find(a => a.name === 'Assembly-CSharp');
+    if (asmGame) {
+      R.engine.notes.push(`Assembly-CSharp decompiled: ${fmtN(asmGame.files)} files, ${fmtN(asmGame.lines)} lines — ${fmtN(d.mapped.byAssembly && d.mapped.byAssembly['Assembly-CSharp'] || 0)} game types with real method bodies (noise stripped, no Cpp2IL diagnostics).`);
+    }
+    if (d.cpp2il) {
+      const cpp = d.cpp2il;
+      const parts = [`Cpp2IL ${cpp.version || ''} IL recovery: ${cpp.methodSummary || 'no summary'}${cpp.metadataVersion ? ` (metadata v${cpp.metadataVersion})` : ''}; ${fmtN(cpp.dlls)} DLLs`];
+      if (cpp.skippedMethods && cpp.skippedMethods.length) {
+        parts.push(`skipped too-big methods: ${cpp.skippedMethods.map(s => `${s.method} (${fmtN(s.bytes)} B)`).join(', ')}`);
+      }
+      R.engine.notes.push(parts.join('; '));
+    }
+    if (d.cleanup) {
+      const cl = d.cleanup;
+      R.engine.notes.push(`Cpp2IL scaffolding stripped from decompiled C#: ${fmtN(cl.removedNotes)} NoteDecompilerIssue calls (${fmtN(cl.inlineNotes)} inline), ${fmtN(cl.removedIlComments)} //IL_ comments, ${fmtN(cl.removedUsings)} Cpp2ILInjected usings, ${fmtN(cl.removedProjectFiles)} project/helper files. Bodies Cpp2IL could not resolve keep explicit placeholder values.`);
+    }
+    if (d.failures && d.failures.length) {
+      const list = d.failures.map(a => `${a.name} (exit ${a.exitCode}: ${(a.errors || [])[0] || a.status})`).join('; ');
+      R.engine.notes.push(`ILSpy partial decompiles: ${list}. The replacement error text stays in the affected files and is listed in ${(d.log && d.log.rel) || 'il2cpp/ilspy.log'}.`);
+    }
+  } else if (d && d.error) {
+    R.engine.notes.push(`IL2CPP decompilation not available: ${d.error}. Classes and methods fall back to dump.cs lines.`);
+  }
+  R.engine.notes.push('IL2CPP game types (Assembly-CSharp first) are ordered at the top of Classes and listed in il2cpp/classes-index.txt; each row shows its cleaned decompiled C# file:line when available.');
   if (rec.analysisError) R.engine.notes.push(`IL2CPP cross-check analysis error: ${rec.analysisError}`);
   const l2 = rec.decrypt && rec.decrypt.layer2;
   if (l2) {
@@ -1155,7 +1209,11 @@ function writeReports(R, summary, det) {
       const cap = c.native && c.methods.length > MAX_REPORT_NATIVE_METHODS ? MAX_REPORT_NATIVE_METHODS : c.methods.length;
       const out = {
         descriptor: c.descriptor, name: c.name, sourceFile: c.sourceFile, rel: c.rel, lines: c.lines,
-        methods: c.methods.slice(0, cap).map(m => ({ name: m.name, signature: m.signature, line: m.line, endLine: m.endLine, error: m.error || null })),
+        methods: c.methods.slice(0, cap).map(m => {
+          const mr = { name: m.name, signature: m.signature, line: m.line, endLine: m.endLine, error: m.error || null };
+          if (m.decompLine) mr.decompLine = m.decompLine;
+          return mr;
+        }),
       };
       if (c.native) {
         out.native = true;
@@ -1176,6 +1234,9 @@ function writeReports(R, summary, det) {
         out.fieldCount = c.fieldCount;
         out.propertyCount = c.propertyCount;
         out.eventCount = c.eventCount;
+        out.decompiled = !!c.decompiled;
+        out.dumpRel = c.dumpRel || null;
+        out.dumpLine = c.dumpLine != null ? c.dumpLine : null;
       }
       return out;
     }),
@@ -1234,11 +1295,33 @@ function writeReports(R, summary, det) {
         if (f && f.rel) md.push(`- Output ${role}: \`${f.rel}\` (${fmtN(f.bytes)} bytes)`);
       }
     }
+    const dd = il.decomp || null;
+    if (dd && dd.ok) {
+      const mm = dd.mapped || {};
+      md.push(`- Decompiled C#: **${fmtN(mm.types)}/${fmtN(mm.typeTotal)} types** and **${fmtN(mm.methods)}/${fmtN(mm.methodTotal)} methods** mapped to ${fmtN(dd.fileCount)} cleaned files (${fmtN(dd.lines)} lines, ${(Number(dd.bytes || 0) / 1048576).toFixed(1)} MB) under \`${dd.sourceRoot}\` via Cpp2IL + ILSpy${dd.unityVersion ? ` (Unity ${dd.unityVersion})` : ''}`);
+      if (dd.cpp2il) {
+        md.push(`- Cpp2IL: ${dd.cpp2il.methodSummary || 'no summary'}; ${fmtN(dd.cpp2il.dlls)} DLL output; ${dd.cpp2il.skippedMethods && dd.cpp2il.skippedMethods.length ? `skipped too-big: ${dd.cpp2il.skippedMethods.map(s => `\`${s.method}\` (${fmtN(s.bytes)} B)`).join(', ')}` : 'no skipped methods'}`);
+      }
+      if (dd.cleanup) {
+        md.push(`- Cleanup: ${fmtN(dd.cleanup.removedNotes)} \`NoteDecompilerIssue\` calls (${fmtN(dd.cleanup.inlineNotes)} inline), ${fmtN(dd.cleanup.removedIlComments)} \`//IL_\` comments, ${fmtN(dd.cleanup.removedUsings)} \`using Cpp2ILInjected;\`, ${fmtN(dd.cleanup.removedProjectFiles)} project/helper files removed`);
+      }
+      const asmRows = (dd.assemblies || []).filter(a => a.files > 0).sort((a, b) => (b.bytes - a.bytes));
+      if (asmRows.length) {
+        md.push(`- Assemblies decompiled: ${asmRows.map(a => `\`${a.name}\` ${fmtN(a.files)} files / ${fmtN(a.lines)} lines`).join(', ')}`);
+      }
+      if (dd.failures && dd.failures.length) {
+        md.push(`- ILSpy partial decompiles: ${dd.failures.map(a => `\`${a.name}\` (exit ${a.exitCode}; ${(a.errors || [])[0] || a.status})`).join('; ')} — error text left inline in affected files; details in \`${(dd.log && dd.log.rel) || 'il2cpp/ilspy.log'}\``);
+      }
+      md.push(`- Not decompiled: ${fmtN(dd.skippedFramework)} framework DLLs (mscorlib/System/Unity*/Mono/netstandard) stay dump.cs-only; ${fmtN((mm.typeTotal || 0) - (mm.types || 0))} types without a source body (compiler-generated closures/display classes, framework types, unresolved recovery) keep their dump.cs line.`);
+      md.push('- Limit: Cpp2IL IL recovery leaves unresolved metadata loads as placeholder expressions in parts of some bodies; stripping its diagnostics removes noise but cannot restore values it failed to resolve. `libil2cpp.so` is disassembled separately as AArch64.');
+    } else {
+      md.push(`- Decompilation: not available${dd && dd.error ? ` (${dd.error})` : ''} — dump.cs lines are used for classes and methods.`);
+      md.push('- Limit: Il2CppDumper recovers metadata, type/method signatures and RVAs; IL2CPP method bodies are not decompiled to C# statements. `libil2cpp.so` is disassembled separately as AArch64.');
+    }
     const unhandledBundles = R.entries.filter(e => /\.bundle$/i.test(e.path || '') && !['decoded', 'readable', 'container'].includes(e.status));
     if (unhandledBundles.length) {
       for (const e of unhandledBundles) md.push(`- Unhandled bundle: \`${e.path}\` (${e.status}, ${fmtN(e.size)} bytes${e.note ? ' — ' + e.note : ''})`);
     }
-    md.push('- Limit: Il2CppDumper recovers metadata, type/method signatures and RVAs; IL2CPP method bodies are not decompiled to C# statements. `libil2cpp.so` is disassembled separately as AArch64.');
     md.push('');
   } else if (R.il2cpp && !R.il2cpp.ok) {
     md.push('## IL2CPP recovery failed');
@@ -1388,6 +1471,9 @@ async function unobfuscate(req) {
       il2cppMethods: summary.counts.il2cppMethods,
       il2cppFields: summary.counts.il2cppFields,
       il2cppImages: summary.counts.il2cppImages,
+      decompiledSources: R.sources.filter(s => s.kind === 'il2cpp-source').length,
+      il2cppDecompiledTypes: R.il2cpp && R.il2cpp.decomp && R.il2cpp.decomp.ok ? R.il2cpp.decomp.mapped.types : 0,
+      il2cppMappedMethods: R.il2cpp && R.il2cpp.decomp && R.il2cpp.decomp.ok ? R.il2cpp.decomp.mapped.methods : 0,
       bytesIn: R.counters.totalBytesIn,
       bytesOut: R.counters.totalBytesOut,
       durationMs: summary.durationMs,

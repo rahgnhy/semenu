@@ -17,6 +17,10 @@ extraResources:
     to: assets/OpenCode-Infinite.bat
   - from: assets/tools/il2cppdumper
     to: assets/tools/il2cppdumper
+  - from: assets/tools/cpp2il
+    to: assets/tools/cpp2il
+  - from: assets/tools/ilspycmd
+    to: assets/tools/ilspycmd
 
 win:
   target:

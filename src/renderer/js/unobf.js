@@ -343,7 +343,7 @@
     flowList([
       { label: 'Detect', state: 'ok', value: `${res.label || res.kind || 'file'}` },
       { label: 'Unpack', state: 'ok', value: `${fmtInt(m.entries)} entries inspected` },
-      { label: 'Decode', state: m.readable ? 'ok' : 'warn', value: `${fmtInt(m.readable)} readable source${m.readable === 1 ? '' : 's'} written${m.il2cppClasses ? ' (incl. IL2CPP dump)' : ''}` },
+      { label: 'Decode', state: m.readable ? 'ok' : 'warn', value: `${fmtInt(m.readable)} readable source${m.readable === 1 ? '' : 's'} written${m.decompiledSources ? ` (incl. ${fmtInt(m.decompiledSources)} decompiled IL2CPP C# files)` : (m.il2cppClasses ? ' (incl. IL2CPP dump)' : '')}` },
       { label: 'Index', state: m.classes ? 'ok' : 'skip', value: indexValue },
       { label: 'Report', state: m.errors ? 'warn' : 'ok', value: `${fmtInt(m.errors)} error${m.errors === 1 ? '' : 's'}, ${fmtInt(m.warnings)} warning${m.warnings === 1 ? '' : 's'}` },
     ]);
@@ -364,7 +364,7 @@
     const m = res ? (res.metrics || {}) : {};
     const eng = res && res.engine;
     box.appendChild(metricTile('Entries', res ? fmtInt(m.entries) : '-', 'inspected'));
-    box.appendChild(metricTile('Readable', res ? fmtInt(m.readable) : '-', res && m.il2cppClasses ? 'decoded sources + IL2CPP dump' : 'decoded sources'));
+    box.appendChild(metricTile('Readable', res ? fmtInt(m.readable) : '-', res && m.decompiledSources ? `decoded sources incl. ${fmtInt(m.decompiledSources)} decompiled C# files` : (res && m.il2cppClasses ? 'decoded sources + IL2CPP dump' : 'decoded sources')));
     const classSub = res && m.il2cppClasses
       ? `${fmtInt(m.il2cppClasses)} IL2CPP \u00b7 ${fmtInt(m.dexClasses)} DEX \u00b7 ${fmtInt(m.nativeClasses)} native`
       : (res && m.nativeClasses ? `${fmtInt(m.dexClasses)} DEX + ${fmtInt(m.nativeClasses)} native AArch64` : (res && m.methods != null ? `${fmtInt(m.methods)} methods` : 'from DEX'));
@@ -402,6 +402,12 @@
         rows.push(['il2cpp', `${il.profile ? il.profile.id : 'stock'} (${il.decryptMode || 'stock'}) \u00b7 ${fmtInt(c.types)} types \u00b7 ${fmtInt(c.methods)} methods \u00b7 ${fmtInt(c.fields)} fields \u00b7 ${fmtInt(c.images)} images \u00b7 verdict ${il.verdict || 'unknown'}`]);
         const f = il.files || {};
         rows.push(['il2cpp output', `${f.dump ? f.dump.rel + ' (' + fmtSize(f.dump.bytes) + ')' : 'no dump'} \u00b7 index ${f.classesIndex ? f.classesIndex.rel : '-'}${f.metadata ? ' \u00b7 metadata ' + f.metadata.rel : ''}`]);
+        const d = il.decomp;
+        if (d && d.ok) {
+          rows.push(['il2cpp C#', `${fmtInt(d.mapped.types)}/${fmtInt(d.mapped.typeTotal)} types \u00b7 ${fmtInt(d.mapped.methods)}/${fmtInt(d.mapped.methodTotal)} methods \u2192 ${fmtInt(d.fileCount)} cleaned files (${fmtSize(d.bytes)}) \u00b7 ${d.sourceRoot}${f.sourceIndex ? ' \u00b7 index ' + f.sourceIndex.rel : ''}`]);
+        } else if (d && d.error) {
+          rows.push(['il2cpp C#', `not decompiled: ${d.error}`]);
+        }
       } else {
         rows.push(['il2cpp', `failed at ${il.stage || 'unknown'}: ${il.error || 'unknown error'}`]);
       }
@@ -566,7 +572,7 @@
   function pickFirstSource(res) {
     const src = res.sources || [];
     const classes = res.classes || [];
-    const ilClass = classes.find(c => c.il2cpp && c.rel);
+    const ilClass = classes.find(c => c.il2cpp && c.decompiled && c.rel) || classes.find(c => c.il2cpp && c.rel);
     if (ilClass) return { rel: ilClass.rel, line: ilClass.line || 1 };
     if (res.metrics && res.metrics.il2cppClasses) {
       const ilSrc = src.find(s => s.kind === 'il2cpp-index' || s.kind === 'il2cpp-dump');
@@ -682,7 +688,7 @@
           h('span', { class: 'unobf-item-text' },
             h('span', { class: 'unobf-item-title', text: c.name, title: c.name }),
             h('span', { class: 'unobf-item-sub', text: c.il2cpp
-              ? `${fmtInt(allMethods.length)} methods${c.image ? ' \u00b7 ' + c.image : ''}${c.namespace ? ' \u00b7 ' + c.namespace : ''}${f && !nameHit ? ` \u00b7 ${fmtInt(methods.length)} match filter` : ''}`
+              ? `${c.decompiled ? 'C# body \u00b7 ' : ''}${fmtInt(allMethods.length)} methods${c.image ? ' \u00b7 ' + c.image : ''}${c.namespace ? ' \u00b7 ' + c.namespace : ''}${f && !nameHit ? ` \u00b7 ${fmtInt(methods.length)} match filter` : ''}`
               : `${fmtInt(allMethods.length)} ${c.native ? 'functions' : 'methods'}${c.sourceFile ? ' \u00b7 ' + c.sourceFile : ''}${f && !nameHit ? ` \u00b7 ${fmtInt(methods.length)} match filter` : ''}` }),
           ),
         );
@@ -690,13 +696,17 @@
         if (open) {
           const mlist = h('div', { class: 'unobf-methods' });
           for (const m of methods.slice(0, METHOD_CAP)) {
+            /* Decompiled C# line when mapped; otherwise the dump.cs method line. */
+            const target = (c.decompiled && m.decompLine)
+              ? { rel: c.rel, line: m.decompLine, kind: 'decompiled C#' }
+              : { rel: c.dumpRel || c.rel, line: m.line, kind: 'dump.cs' };
             mlist.appendChild(h('button', {
               class: 'unobf-method',
-              title: `line ${m.line}`,
-              onclick: (e) => { e.stopPropagation(); openSource(c.rel, { line: m.line }); },
+              title: `line ${target.line} (${target.kind})`,
+              onclick: (e) => { e.stopPropagation(); openSource(target.rel, { line: target.line }); },
             },
               h('span', { class: 'unobf-method-sig', text: m.signature || m.name }),
-              h('span', { class: 'unobf-method-line', text: `L${m.line}` }),
+              h('span', { class: 'unobf-method-line', text: `L${target.line}` }),
             ));
           }
           if (methods.length > METHOD_CAP) {
