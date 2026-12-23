@@ -16,6 +16,7 @@ const vm = require('vm');
 const acorn = require('acorn');
 
 const obf = require('../src/main/obf');
+const { recoverIl2cpp } = require('../src/main/il2cpp-unobf');
 const { openZip } = require('../src/main/obf/zip');
 const { detectBuffer } = require('../src/main/obf/detect');
 const { decodeAxml } = require('../src/main/obf/axml');
@@ -358,6 +359,105 @@ const main = async () => {
       check('readLines blocks path traversal', bad.ok === false, bad.error);
       check('Gilla UNOBF: fast enough (< 20s)', ms < 20000, ms + ' ms');
       console.log(`  Gilla: ${r.metrics.readable} readable, ${r.metrics.classes} classes, ${r.metrics.methods} methods, ${r.metrics.entries} entries, ${ms} ms`);
+    }
+
+    /* ------------------------------------------ real Gilla.apk (Unity IL2CPP) */
+    const gillaIl2cpp = findApk(['Gilla.apk']);
+    if (!gillaIl2cpp) {
+      section('Real APK: Gilla.apk (IL2CPP) - skipped');
+    } else {
+      section('Real APK: Gilla.apk (IL2CPP)');
+      const before = sha256File(gillaIl2cpp);
+      const t0 = Date.now();
+      const r = await obf.unobfuscate({ filePath: gillaIl2cpp });
+      const ms = Date.now() - t0;
+      createdOut.push(r.outDir);
+      check('Gilla IL2CPP UNOBF: ok', r.ok, r.error);
+      check('Gilla IL2CPP UNOBF: zero errors and warnings', r.errors.length === 0 && r.warnings.length === 0, r.errors.concat(r.warnings).slice(0, 3).join('; '));
+      check('Gilla IL2CPP UNOBF: source APK untouched', sha256File(gillaIl2cpp) === before);
+      const il = r.il2cpp || {};
+      check('Gilla IL2CPP UNOBF: GMW1/GMW2 profile recovered', il.ok === true && il.profile && il.profile.id === 'gilla-gmw1+gmw2' && il.decryptMode === 'gmw', JSON.stringify({ ok: il.ok, profile: il.profile && il.profile.id, mode: il.decryptMode, stage: il.stage, error: il.error }));
+      check('Gilla IL2CPP UNOBF: Il2CppDumper verdict pass', il.verdict === 'pass' && (!il.verdictReasons || il.verdictReasons.length === 0), `${il.verdict} ${(il.verdictReasons || []).join('; ')}`);
+      const ic = il.counts || {};
+      check('Gilla IL2CPP UNOBF: metadata counts', ic.types === 18773 && ic.methods === 133792 && ic.fields === 89967 && ic.images === 102 && ic.lines === 1305236, JSON.stringify(ic));
+      check('Gilla IL2CPP UNOBF: enum repair applied', (il.metadata && il.metadata.repairs || []).some(x => x.code === 'element-type-derived' && x.types === 2081), JSON.stringify(il.metadata && il.metadata.repairs));
+      const mm = r.metrics || {};
+      check('Gilla IL2CPP UNOBF: metrics separate IL2CPP/DEX/native', mm.classes === 23550 && mm.il2cppClasses === 18773 && mm.dexClasses === 4758 && mm.nativeClasses === 19 && mm.nativeFunctions === 215729 && mm.il2cppMethods === 133792 && mm.methods === 384549,
+        JSON.stringify({ classes: mm.classes, il2cpp: mm.il2cppClasses, dex: mm.dexClasses, native: mm.nativeClasses, methods: mm.methods }));
+      const classes = r.classes || [];
+      check('Gilla IL2CPP UNOBF: IL2CPP types ordered at the top of Classes', classes.length >= 18773 && classes.slice(0, 18773).every(c => c.il2cpp === true) && classes[18773] && !classes[18773].il2cpp,
+        `${classes.slice(0, 3).map(c => c.name).join(', ')} | first non-IL2CPP: ${classes[18773] && classes[18773].name}`);
+      const first = classes[0] || {};
+      check('Gilla IL2CPP UNOBF: first class is a real game class', first.name === 'ApeAvatarDriver' && first.image === 'Assembly-CSharp.dll' && first.line === 110 && first.methodsTotal === 21 && first.methods.length === 21,
+        `${first.name} ${first.image} L${first.line} ${first.methodsTotal}m`);
+      const contentClass = classes.find(c => c.il2cpp && c.name === 'GillaContent');
+      check('Gilla IL2CPP UNOBF: GillaContent game class indexed', !!contentClass && contentClass.image === 'Assembly-CSharp.dll' && contentClass.line > 9000 && contentClass.methods.length > 0,
+        contentClass && `${contentClass.image} L${contentClass.line} ${contentClass.methods.length}m`);
+      check('Gilla IL2CPP UNOBF: IL2CPP sources prepended in importance order',
+        r.sources.slice(0, 5).map(s => s.rel).join(',') === 'il2cpp/dump.cs,il2cpp/classes-index.txt,il2cpp/report.md,il2cpp/stringliteral.json,il2cpp/types.csv',
+        r.sources.slice(0, 6).map(s => s.rel).join(','));
+      const dumpPath = path.join(r.outDir, 'il2cpp', 'dump.cs');
+      const metaPath = path.join(r.outDir, 'il2cpp', 'global-metadata.decrypted.dat');
+      check('Gilla IL2CPP UNOBF: readable outputs written',
+        fs.existsSync(dumpPath) && fs.statSync(dumpPath).size === 47406229 &&
+        fs.existsSync(path.join(r.outDir, 'il2cpp', 'classes-index.txt')) &&
+        fs.existsSync(path.join(r.outDir, 'il2cpp', 'report.md')) &&
+        fs.existsSync(path.join(r.outDir, 'il2cpp', 'types.csv')) &&
+        fs.existsSync(path.join(r.outDir, 'il2cpp', 'stringliteral.json')) &&
+        fs.existsSync(metaPath) && fs.statSync(metaPath).size === 17873612,
+        `${fs.existsSync(dumpPath) ? fs.statSync(dumpPath).size : 0} / ${fs.existsSync(metaPath) ? fs.statSync(metaPath).size : 0}`);
+      const metaMagic = fs.existsSync(metaPath) ? fs.readFileSync(metaPath).subarray(0, 4).toString('hex') : '';
+      check('Gilla IL2CPP UNOBF: decrypted metadata has stock v31 magic', metaMagic === 'af1bb1fa', metaMagic);
+      const dumpStart = obf.readLines(r.outDir, 'il2cpp/dump.cs', { startLine: 108, maxLines: 5 });
+      check('Gilla IL2CPP UNOBF: game class readable at its dump line', dumpStart.ok && dumpStart.lines.some(l => l.n === 110 && /public class ApeAvatarDriver/.test(l.text)),
+        dumpStart.lines && dumpStart.lines.find(l => l.n === 110) && dumpStart.lines.find(l => l.n === 110).text);
+      const firstMethod = first.methods && first.methods[0];
+      const methodChunk = firstMethod ? obf.readLines(r.outDir, 'il2cpp/dump.cs', { startLine: firstMethod.line, maxLines: 1 }) : { ok: false };
+      check('Gilla IL2CPP UNOBF: method line index opens dump.cs', !!firstMethod && methodChunk.ok && methodChunk.lines[0].n === firstMethod.line && methodChunk.lines[0].text.includes('get_BodyYaw'),
+        firstMethod && `L${firstMethod.line}: ${methodChunk.lines && methodChunk.lines[0] && methodChunk.lines[0].text}`);
+      const idxHead = obf.readLines(r.outDir, 'il2cpp/classes-index.txt', { startLine: 1, maxLines: 140 });
+      const idxText = idxHead.ok ? idxHead.lines.map(l => l.text).join('\n') : '';
+      check('Gilla IL2CPP UNOBF: classes index game-first and names GillaContent', idxHead.ok && /ApeAvatarDriver \[1\]/.test(idxText) && /GillaContent \[185\]/.test(idxText) && idxText.indexOf('ApeAvatarDriver') < idxText.indexOf('GillaContent'),
+        idxHead.lines && idxHead.lines.slice(5, 7).map(l => l.text.trim()).join(' | '));
+      const metaEntry = r.entries.find(e => /global-metadata\.dat$/.test(e.path)) || {};
+      check('Gilla IL2CPP UNOBF: metadata entry reported recovered, not binary',
+        metaEntry.status === 'decoded' && metaEntry.kind === 'il2cpp-metadata' && metaEntry.readable === 'il2cpp/classes-index.txt' && /GMW1\/GMW2 decrypted/.test(metaEntry.note || ''),
+        `${metaEntry.status} ${metaEntry.kind} ${metaEntry.readable}`);
+      const libEntry = r.entries.find(e => /libil2cpp\.so$/.test(e.path)) || {};
+      const gmwEntry = r.entries.find(e => /libgmw\.so$/.test(e.path)) || {};
+      check('Gilla IL2CPP UNOBF: libil2cpp and libgmw entries annotated',
+        libEntry.status === 'disassembled' && libEntry.il2cpp && libEntry.il2cpp.dumped === true && /IL2CPP metadata dumped/.test(libEntry.note || '') && gmwEntry.il2cpp && gmwEntry.il2cpp.used === true,
+        `${libEntry.note} | ${gmwEntry.note}`);
+      const mainBundle = r.entries.find(e => /\/main\.bundle$/.test(e.path)) || {};
+      const contentBundle = r.entries.find(e => /\/content\.bundle$/.test(e.path)) || {};
+      check('Gilla IL2CPP UNOBF: unhandled bundles stay honest', mainBundle.status === 'skipped' && contentBundle.status === 'binary' && !mainBundle.readable && !contentBundle.readable,
+        `${mainBundle.status} / ${contentBundle.status}`);
+      const notes = ((r.engine && r.engine.notes) || []).join('\n');
+      check('Gilla IL2CPP UNOBF: engine notes name limits and unhandled bundles',
+        /IL2CPP game types \(Assembly-CSharp first\)/.test(notes) && /not decompiled method bodies/.test(notes) && /Unhandled Unity content bundles/.test(notes) && /main\.bundle/.test(notes) && /content\.bundle/.test(notes),
+        notes.slice(0, 450));
+      const reportMd = fs.readFileSync(path.join(r.outDir, 'report.md'), 'utf8');
+      check('Gilla IL2CPP UNOBF: report.md carries IL2CPP recovery section and limits',
+        /## IL2CPP recovery/.test(reportMd) && /gilla-gmw1\+gmw2/.test(reportMd) && /Il2CppDumper: verdict \*\*PASS\*\*/.test(reportMd) && /Unhandled bundle: `Gilla!\/assets\/gilla\/main\.bundle`/.test(reportMd) && /Unhandled bundle: `Gilla!\/assets\/gilla\/content\.bundle`/.test(reportMd) && /not decompiled to C# statements/.test(reportMd),
+        reportMd.split('\n').filter(l => /IL2CPP recovery|Unhandled bundle|verdict/.test(l)).slice(0, 4).join(' | '));
+      const reportJson = JSON.parse(fs.readFileSync(path.join(r.outDir, 'report.json'), 'utf8'));
+      check('Gilla IL2CPP UNOBF: report.json exposes il2cpp summary and class fields',
+        reportJson.il2cpp && reportJson.il2cpp.ok === true && reportJson.summary.il2cpp.ok === true && reportJson.classes[0].il2cpp === true && reportJson.classes[0].line === 110 && reportJson.classes[0].namespace === '',
+        JSON.stringify({ top: reportJson.il2cpp && reportJson.il2cpp.profile && reportJson.il2cpp.profile.id, first: reportJson.classes[0].name }));
+      check('Gilla IL2CPP UNOBF: runtime under 120s', ms < 120000, ms + ' ms');
+      console.log(`  Gilla.apk: ${r.metrics.readable} readable, ${r.metrics.il2cppClasses} IL2CPP + ${r.metrics.dexClasses} DEX + ${r.metrics.nativeClasses} native classes, ${il.timings && il.timings.total} ms IL2CPP pipeline, ${ms} ms total`);
+    }
+
+    /* ------------------------------------------------ recoverIl2cpp failure path */
+    section('IL2CPP failure path');
+    {
+      const failOut = tmpDir('semenu-il2cpp-fail-');
+      createdOut.push(failOut);
+      const wrapped = Buffer.alloc(0x34);
+      wrapped.write('GMW1', 0, 'latin1');
+      const bad = await recoverIl2cpp({ lib: Buffer.from('libil2cpp placeholder'), meta: wrapped, outDir: failOut });
+      check('GMW1 metadata without libgmw.so fails honestly at decrypt', bad.ok === false && bad.stage === 'decrypt' && /libgmw\.so is missing/.test(bad.error || ''), `${bad.stage}: ${bad.error}`);
+      check('failure writes no dump or classes index', !fs.existsSync(path.join(failOut, 'il2cpp', 'dump.cs')) && !fs.existsSync(path.join(failOut, 'il2cpp', 'classes-index.txt')));
     }
 
     /* ------------------------------------------------- large real APK (tiramisu) */

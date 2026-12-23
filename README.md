@@ -3,7 +3,7 @@
 A compact liquid-glass utility console for Windows. Animated glass background,
 five workspaces, real measurements.
 
-![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.8-a78bfa)
+![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.9-a78bfa)
 
 ---
 
@@ -36,8 +36,8 @@ npm run dist       # build the installer and portable executable
 
 Pre-built binaries live in `dist/`:
 
-- `semenu-v1.0.8-Setup.exe` - NSIS installer
-- `semenu-v1.0.8.exe` - single-file portable build
+- `semenu-v1.0.9-Setup.exe` - NSIS installer
+- `semenu-v1.0.9.exe` - single-file portable build
 
 ## Background animations
 
@@ -121,6 +121,23 @@ are never modified and decoded code is never executed.
   archives included). DEX classes become Java files and one full smali listing;
   `AndroidManifest.xml` is decoded from binary AXML; `resources.arsc` is decoded
   into a readable resource table with its global string pool.
+- **Unity IL2CPP APKs** — when an archive carries `libil2cpp.so` plus
+  `global-metadata.dat` (and `libgmw.so` for a GMW1 wrapper), Unobf runs the
+  same asynchronous recovery as the Dumper workspace: GMW1/GMW2 or container
+  decryption, metadata validation/repair, the bundled Il2CppDumper, cross-check
+  and naming analysis. It writes `il2cpp/dump.cs`, `il2cpp/classes-index.txt`,
+  `il2cpp/report.md`, `il2cpp/stringliteral.json`, `il2cpp/types.csv` and, when
+  decryption was needed, `il2cpp/global-metadata.decrypted.dat`. IL2CPP types
+  and those sources are prepended in importance order: `Assembly-CSharp` game
+  types first, then other app/third-party assemblies, Unity and system
+  assemblies (compiler-generated helpers last within each assembly), followed
+  by DEX classes and native images. Clicking an IL2CPP type or method opens
+  `il2cpp/dump.cs` at its line. Limits stay explicit in the summary and report:
+  `dump.cs` carries signatures, fields and RVAs (C# method bodies are not
+  decompiled), `libil2cpp.so` is disassembled separately as AArch64, and
+  encrypted content bundles that have no recovered format/key remain listed as
+  unhandled — on `Gilla.apk` that is `assets/gilla/main.bundle` (639 MB, over
+  the 256 MB entry cap) and `assets/gilla/content.bundle` (209 MB, binary).
 - JavaScript is pretty-printed, and deobfuscated when `_0x…` identifiers are
   present (IIFE unwrap, constant folding in a bounded side-effect-free
   interpreter, switch-state deflatten, dead-code and decoder removal, readable
@@ -188,6 +205,7 @@ src/
     il2cpp-obfuscation.js 23 naming signals, role propagation, rename worklist
     il2cpp-report.js      run log, report.md/json, types.csv, rename map
     il2cpp-query.js       search, type detail, re-analysis of an output folder
+    il2cpp-unobf.js       shared async IL2CPP recover/dump/index pipeline for Unobf
     obf/
       index.js       Unobf / Obf orchestrator, source index, readers, search
       zip.js         pure-Node ZIP reader

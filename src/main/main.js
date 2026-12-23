@@ -1579,7 +1579,7 @@ async function bootstrap() {
         await js(`window.SEMENU.app.activateTab('unobf'); true;`);
         await sleep(600);
         await js(`(() => { const m = window.SEMENU.modules.unobf; m.accept(${JSON.stringify(target)}, ${JSON.stringify(path.basename(target))}); document.getElementById('unobf-run').click(); return true; })()`);
-        for (let i = 0; i < 240; i++) {
+        for (let i = 0; i < 480; i++) {
           const st = await js(`document.getElementById('unobf-status').dataset.state`);
           if (st === 'done' || st === 'error') break;
           await sleep(250);

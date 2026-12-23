@@ -30,6 +30,7 @@ const { obfuscateJs, PROFILES } = require('./js-obf');
 const dotnet = require('./dotnet');
 const { readableLua } = require('./lua');
 const { vaultEncode, vaultDecode, vaultStub } = require('./vault');
+const { recoverIl2cpp } = require('../il2cpp-unobf');
 
 /* ------------------------------------------------------------------ paths */
 
@@ -202,8 +203,14 @@ function makeRun(outDir, filePath, name) {
     entries: [],
     errors: [],
     warnings: [],
-    counters: { files: 0, dex: 0, classes: 0, methods: 0, nativeClasses: 0, nativeFunctions: 0, jsDeobf: 0, stringsFolded: 0, totalBytesIn: 0, totalBytesOut: 0 },
+    counters: {
+      files: 0, dex: 0, classes: 0, methods: 0, nativeClasses: 0, nativeFunctions: 0,
+      il2cppClasses: 0, il2cppMethods: 0, il2cppFields: 0, il2cppImages: 0,
+      jsDeobf: 0, stringsFolded: 0, totalBytesIn: 0, totalBytesOut: 0,
+    },
     startedAt: Date.now(),
+    il2cpp: null,
+    il2cppTried: false,
   };
 }
 
@@ -541,6 +548,264 @@ function processDotnet(R, buf, virt, outBase, entry) {
   }
 }
 
+/* ------------------------------------------------------- IL2CPP pipeline */
+
+function zipDirOf(name) {
+  const i = String(name).lastIndexOf('/');
+  return i < 0 ? '' : name.slice(0, i);
+}
+
+function findIl2cppSet(entries) {
+  const files = entries.filter(e => !e.isDirectory);
+  const libs = files.filter(e => /(^|\/)libil2cpp\.so$/i.test(e.name));
+  const metas = files.filter(e => /(^|\/)global-metadata\.dat$/i.test(e.name));
+  if (!libs.length || !metas.length) return null;
+  const gmws = files.filter(e => /(^|\/)libgmw\.so$/i.test(e.name));
+  const score = e => {
+    const d = zipDirOf(e.name);
+    let s = 0;
+    if (/arm64-v8a/i.test(d)) s += 100;
+    else if (/armeabi-v7a/i.test(d)) s += 30;
+    else if (/x86_64/i.test(d)) s += 10;
+    if (gmws.some(g => zipDirOf(g.name) === d)) s += 50;
+    return s;
+  };
+  libs.sort((a, b) => (score(b) - score(a)) || (a.name.length - b.name.length));
+  const lib = libs[0];
+  const d = zipDirOf(lib.name);
+  const gmw = gmws.find(g => zipDirOf(g.name) === d) || gmws[0] || null;
+  metas.sort((a, b) => {
+    const sa = /(^|\/)assets\/bin\/Data\/Managed\/Metadata\/global-metadata\.dat$/i.test(a.name) ? 0 : 1;
+    const sb = /(^|\/)assets\/bin\/Data\/Managed\/Metadata\/global-metadata\.dat$/i.test(b.name) ? 0 : 1;
+    return (sa - sb) || (a.name.length - b.name.length);
+  });
+  return { lib, meta: metas[0], gmw, abi: d.split('/').pop() || '' };
+}
+
+function findRecordedEntry(R, zipName) {
+  const suffix = '!/' + zipName;
+  for (let i = R.entries.length - 1; i >= 0; i--) {
+    const p = R.entries[i].path || '';
+    if (p.endsWith(suffix) || p === zipName) return R.entries[i];
+  }
+  return null;
+}
+
+function fileLineCount(p, fallback) {
+  try { return countLines(fs.readFileSync(p, 'utf8')); }
+  catch (e) { return fallback || 0; }
+}
+
+function addIl2cppSources(R, rec) {
+  const f = rec.files || {};
+  const c = rec.counts || {};
+  const pid = (rec.profile && rec.profile.id) || 'stock';
+  const n = v => Number(v || 0).toLocaleString('en-US');
+  const added = [];
+  const push = (file, def) => {
+    if (!file || !file.rel) return;
+    const rel = file.rel;
+    const full = path.join(R.outDir, ...rel.split('/'));
+    const lines = def.lines != null ? def.lines : fileLineCount(full);
+    addSource(R, rel, {
+      title: def.title || rel,
+      language: def.language,
+      kind: def.kind,
+      lines,
+      note: def.note,
+      virtual: rel,
+    });
+    added.push(rel);
+  };
+  push(f.dump, {
+    title: `Il2CppDumper dump.cs [${pid}]`,
+    language: 'csharp',
+    kind: 'il2cpp-dump',
+    lines: c.lines,
+    note: `${n(c.types)} types, ${n(c.methods)} methods, ${n(c.fields)} fields, ${n(c.images)} images - C# signatures with RVAs; IL2CPP method bodies are not decompiled`,
+  });
+  push(f.classesIndex, {
+    title: 'IL2CPP type index (importance ordered)',
+    language: 'text',
+    kind: 'il2cpp-index',
+    lines: (rec.classes ? rec.classes.length : c.types) + 5,
+    note: 'Assembly-CSharp game types first, then other app/third-party assemblies, Unity, system; compiler-generated helpers last per assembly',
+  });
+  push(f.report, {
+    title: 'IL2CPP recovery report',
+    language: 'markdown',
+    kind: 'il2cpp-report',
+    note: 'decryption profile, repairs, cross-check verdict and Dumper run log',
+  });
+  push(f.stringLiterals, {
+    title: 'IL2CPP string literals',
+    language: 'json',
+    kind: 'il2cpp-strings',
+    note: 'string literals extracted by Il2CppDumper from metadata',
+  });
+  push(f.types, {
+    title: 'IL2CPP types.csv',
+    language: 'text',
+    kind: 'il2cpp-types',
+    note: 'one row per IL2CPP type with role and confidence',
+  });
+  if (added.length) {
+    const set = new Set(added);
+    R.sources = R.sources.filter(s => set.has(s.rel)).concat(R.sources.filter(s => !set.has(s.rel)));
+  }
+  return added;
+}
+
+async function maybeRecoverIl2cpp(R, z, entries, archiveEntry, captured) {
+  if (R.il2cppTried) return;
+  const set = findIl2cppSet(entries);
+  if (!set) return;
+  R.il2cppTried = true;
+
+  const metaEntry = findRecordedEntry(R, set.meta.name);
+  const gmwEntry = set.gmw ? findRecordedEntry(R, set.gmw.name) : null;
+  const libEntry = findRecordedEntry(R, set.lib.name);
+  const fail = (stage, error, extra) => {
+    const msg = `IL2CPP recovery failed at ${stage}: ${error}`;
+    R.errors.push(`${set.lib.name} + ${set.meta.name}: ${msg}`);
+    if (metaEntry) {
+      metaEntry.status = 'error';
+      metaEntry.error = error;
+      metaEntry.note = `${msg}${extra ? ' - ' + extra : ''}`;
+    }
+    R.il2cpp = Object.assign({ ok: false, stage, error }, extra ? { detail: extra } : {});
+    if (R.engine) {
+      R.engine.notes = (R.engine.notes || []).filter(n => !/Feed this APK to the Il2CppDumper tab/.test(n));
+      R.engine.notes.push(`IL2CPP metadata recovery failed at ${stage}: ${error}`);
+    }
+  };
+
+  let libBuf, metaBuf, gmwBuf = null;
+  try {
+    libBuf = (captured && captured.lib) || z.read(set.lib);
+    metaBuf = (captured && captured.meta) || z.read(set.meta);
+    if (set.gmw) gmwBuf = (captured && captured.gmw) || z.read(set.gmw);
+  } catch (e) {
+    fail('extract', e.message);
+    return;
+  }
+
+  let rec;
+  try {
+    rec = await recoverIl2cpp({
+      apkPath: R.filePath,
+      lib: libBuf,
+      meta: metaBuf,
+      gmw: gmwBuf,
+      outDir: R.outDir,
+      relDir: 'il2cpp',
+    });
+  } catch (e) {
+    rec = { ok: false, stage: 'unexpected', error: e.message };
+  }
+  if (!rec || !rec.ok) {
+    fail((rec && rec.stage) || 'unknown', (rec && rec.error) || 'unknown error', rec && rec.decrypt ? `mode ${rec.decrypt.mode}` : '');
+    return;
+  }
+
+  const classes = rec.classes || [];
+  const counts = rec.counts || {};
+  R.classes = classes.concat(R.classes);
+  R.counters.classes += classes.length;
+  R.counters.il2cppClasses += classes.length;
+  R.counters.methods += counts.methods || 0;
+  R.counters.il2cppMethods += counts.methods || 0;
+  R.counters.il2cppFields += counts.fields || 0;
+  R.counters.il2cppImages += counts.images || 0;
+
+  const addedSources = addIl2cppSources(R, rec);
+  const profile = rec.profile || { id: 'stock', label: 'stock IL2CPP metadata' };
+  const metaInfo = rec.metadata || {};
+  const metaVersion = metaInfo.version != null ? metaInfo.version : '?';
+  const mode = rec.decryptMode || 'stock';
+  const how = mode === 'gmw' ? 'GMW1/GMW2 decrypted' : mode === 'container' ? 'container decrypted' : 'stock';
+  const fmtN = v => Number(v || 0).toLocaleString('en-US');
+  const metaRel = rec.files && rec.files.metadata ? rec.files.metadata.rel : null;
+  const indexRel = rec.files && rec.files.classesIndex ? rec.files.classesIndex.rel : null;
+  const dumpRel = rec.files && rec.files.dump ? rec.files.dump.rel : null;
+
+  R.il2cpp = {
+    ok: true,
+    dir: rec.dir || 'il2cpp',
+    profile,
+    decryptMode: mode,
+    counts,
+    metadata: metaInfo,
+    verdict: rec.verdict,
+    verdictReasons: rec.verdictReasons,
+    analysisError: rec.analysisError || null,
+    registrationVa: rec.registrationVa,
+    decrypt: rec.decrypt || null,
+    files: rec.files || {},
+    timings: rec.timings || null,
+    sources: addedSources,
+  };
+
+  if (metaEntry) {
+    metaEntry.kind = 'il2cpp-metadata';
+    metaEntry.label = 'IL2CPP metadata (recovered)';
+    metaEntry.status = 'decoded';
+    metaEntry.readable = indexRel || (rec.files && rec.files.report ? rec.files.report.rel : null);
+    metaEntry.note = `IL2CPP metadata ${how} (${profile.id}) -> stock v${metaVersion}: ${fmtN(counts.types)} types, ${fmtN(counts.methods)} methods, ${fmtN(counts.fields)} fields, ${fmtN(counts.images)} images`
+      + (metaRel ? `; decrypted metadata: ${metaRel}` : '')
+      + (indexRel ? `; type index: ${indexRel}` : '');
+    metaEntry.il2cpp = {
+      profile: profile.id,
+      decryptMode: mode,
+      metadataVersion: metaVersion,
+      types: counts.types,
+      methods: counts.methods,
+      fields: counts.fields,
+      images: counts.images,
+      dump: dumpRel,
+      index: indexRel,
+      metadataFile: metaRel,
+    };
+  }
+  if (gmwEntry) {
+    gmwEntry.il2cpp = { used: true, profile: profile.id, decryptMode: mode };
+    if (gmwEntry.note && !/IL2CPP metadata/.test(gmwEntry.note)) gmwEntry.note += `; GMW wrapper keyed the IL2CPP metadata recovery (${profile.id})`;
+  }
+  if (libEntry) {
+    libEntry.il2cpp = { dumped: true, types: counts.types, methods: counts.methods, dump: dumpRel };
+    if (libEntry.note && !/IL2CPP metadata dumped/.test(libEntry.note)) libEntry.note += `; IL2CPP metadata dumped (${fmtN(counts.types)} types)`;
+  }
+
+  if (!R.engine || /generic archive/i.test(R.engine.name || '')) {
+    R.engine = {
+      name: 'Unity IL2CPP',
+      confidence: 0.96,
+      evidence: ['libil2cpp.so native runtime', 'global-metadata.dat metadata'],
+      notes: [],
+    };
+  }
+  R.engine.evidence = R.engine.evidence || [];
+  R.engine.evidence = R.engine.evidence.filter(e => !/IL2CPP metadata recovered/.test(e));
+  R.engine.evidence.push(`IL2CPP metadata recovered (${profile.id}, ${mode}) -> stock v${metaVersion}: ${fmtN(counts.types)} types, ${fmtN(counts.methods)} methods, ${fmtN(counts.fields)} fields in ${fmtN(counts.images)} images; dump at ${dumpRel}`);
+  if (rec.verdict) R.engine.evidence.push(`Il2CppDumper cross-check verdict: ${String(rec.verdict).toUpperCase()}${rec.verdictReasons && rec.verdictReasons.length ? ' (' + rec.verdictReasons.slice(0, 3).join('; ') + ')' : ''}`);
+  R.engine.notes = (R.engine.notes || []).filter(n => !/Feed this APK to the Il2CppDumper tab/.test(n));
+  R.engine.notes = R.engine.notes.filter(n => !/IL2CPP game types|IL2CPP method bodies/.test(n));
+  R.engine.notes.push('IL2CPP game types (Assembly-CSharp first) are ordered at the top of Classes and listed in il2cpp/classes-index.txt; dump.cs carries type/method signatures and RVAs, not decompiled method bodies.');
+  if (rec.analysisError) R.engine.notes.push(`IL2CPP cross-check analysis error: ${rec.analysisError}`);
+  const l2 = rec.decrypt && rec.decrypt.layer2;
+  if (l2) {
+    R.engine.notes.push(`GMW2 table mapping: ${fmtN(l2.tablesEmitted)} of ${fmtN(l2.tableCount)} tables emitted; ${fmtN(l2.droppedCount)} rows (${fmtN(l2.droppedBytes)} bytes) not mapped to stock v31 were dropped; ${(l2.notEmitted || []).length} tables not emitted; ${(l2.absent || []).length} absent.`);
+  }
+  const unhandledBundles = R.entries.filter(e => /\.bundle$/i.test(e.path || '') && !['decoded', 'readable', 'container'].includes(e.status));
+  if (unhandledBundles.length) {
+    const list = unhandledBundles.map(e => `${e.path} (${e.status}, ${fmtN(e.size)} B${e.note ? ': ' + e.note : ''})`).join('; ');
+    R.engine.notes.push(`Unhandled Unity content bundles: ${list}. Their formats/keys are not recovered, so game assets inside them are not decoded.`);
+  }
+  if (rec.timings && rec.timings.total != null) {
+    R.il2cpp.timings = rec.timings;
+  }
+}
+
 /* ------------------------------------------------------- generic dispatch */
 
 async function processBuffer(R, buf, virt, depth, prefixDir) {
@@ -798,6 +1063,8 @@ async function expandArchive(R, buf, virt, depth, prefixDir, archiveEntry) {
   }
 
   const nestedBase = virt.replace(/\.(zip|apk|jar|xapk|apks)$/i, '');
+  const il2cppSet = findIl2cppSet(entries);
+  const il2cppBufs = il2cppSet ? { lib: null, meta: null, gmw: null } : null;
   let count = 0;
   for (const e of entries) {
     if (e.isDirectory) continue;
@@ -815,9 +1082,20 @@ async function expandArchive(R, buf, virt, depth, prefixDir, archiveEntry) {
       R.errors.push(`${childVirt}: ${err.message}`);
       continue;
     }
+    if (il2cppBufs) {
+      if (e === il2cppSet.lib) il2cppBufs.lib = eb;
+      else if (e === il2cppSet.meta) il2cppBufs.meta = eb;
+      else if (il2cppSet.gmw && e === il2cppSet.gmw) il2cppBufs.gmw = eb;
+    }
     await processBuffer(R, eb, childVirt, depth + 1, childPrefix);
   }
   if (archiveEntry) archiveEntry.entryCount = entries.length;
+  try {
+    await maybeRecoverIl2cpp(R, z, entries, archiveEntry, il2cppBufs);
+  } catch (e) {
+    R.errors.push(`${virt}: IL2CPP recovery crashed: ${e.message}`);
+    R.il2cpp = Object.assign({}, R.il2cpp || {}, { ok: false, stage: 'crash', error: e.message });
+  }
 }
 
 /* ------------------------------------------------------------- top driver */
@@ -831,20 +1109,28 @@ function buildSummary(R, det, kind) {
   for (const e of R.entries) byKind[e.kind] = (byKind[e.kind] || 0) + 1;
   const lang = {};
   for (const s of R.sources) lang[s.language] = (lang[s.language] || 0) + 1;
+  const dexClasses = R.counters.classes - R.counters.nativeClasses - R.counters.il2cppClasses;
+  const dexMethods = R.counters.methods - R.counters.nativeFunctions - R.counters.il2cppMethods;
   return {
     input: { path: R.filePath, name: R.name, bytes: R.counters.totalBytesIn, kind, label: det.label },
     engine: R.engine || null,
     manifest: R.manifest || null,
+    il2cpp: R.il2cpp || null,
     counts: {
       entries: R.entries.length,
       containers: R.entries.filter(e => e.status === 'container').length,
       readableSources: R.sources.filter(s => s.kind !== 'report').length,
       classes: R.counters.classes,
       methods: R.counters.methods,
-      dexClasses: R.counters.classes - R.counters.nativeClasses,
-      dexMethods: R.counters.methods - R.counters.nativeFunctions,
+      dexClasses,
+      dexMethods,
       nativeClasses: R.counters.nativeClasses,
       nativeFunctions: R.counters.nativeFunctions,
+      il2cppClasses: R.counters.il2cppClasses,
+      il2cppTypes: R.counters.il2cppClasses,
+      il2cppMethods: R.counters.il2cppMethods,
+      il2cppFields: R.counters.il2cppFields,
+      il2cppImages: R.counters.il2cppImages,
       dexFiles: R.counters.dex,
       errors: R.errors.length,
       warnings: R.warnings.length,
@@ -863,6 +1149,7 @@ function writeReports(R, summary, det) {
     summary,
     engine: R.engine || null,
     manifest: R.manifest || null,
+    il2cpp: R.il2cpp || null,
     classes: R.classes.map(c => {
       const MAX_REPORT_NATIVE_METHODS = 1000;
       const cap = c.native && c.methods.length > MAX_REPORT_NATIVE_METHODS ? MAX_REPORT_NATIVE_METHODS : c.methods.length;
@@ -876,6 +1163,20 @@ function writeReports(R, summary, det) {
         if (cap < c.methods.length) out.methodsTruncated = true;
         if (c.functionsIndex) out.functionsIndex = c.functionsIndex;
       }
+      if (c.il2cpp) {
+        out.il2cpp = true;
+        out.kind = c.kind;
+        out.namespace = c.namespace;
+        out.image = c.image;
+        out.parent = c.parent;
+        out.typeDefIndex = c.typeDefIndex;
+        out.line = c.line;
+        out.lineEnd = c.lineEnd;
+        out.methodsTotal = c.methods.length;
+        out.fieldCount = c.fieldCount;
+        out.propertyCount = c.propertyCount;
+        out.eventCount = c.eventCount;
+      }
       return out;
     }),
     sources: R.sources,
@@ -884,7 +1185,8 @@ function writeReports(R, summary, det) {
     warnings: R.warnings,
   };
   const jsonRel = 'report.json';
-  writeOut(R.outDir, jsonRel, JSON.stringify(report, null, 2));
+  const jsonText = JSON.stringify(report, null, 2);
+  writeOut(R.outDir, jsonRel, jsonText);
   const md = [];
   md.push(`# Unobf report — ${R.name}`);
   md.push('');
@@ -902,8 +1204,53 @@ function writeReports(R, summary, det) {
     for (const n of R.engine.notes || []) md.push(`- ${n}`);
     md.push('');
   }
+  if (R.il2cpp && R.il2cpp.ok) {
+    const il = R.il2cpp;
+    const fmtN = v => Number(v || 0).toLocaleString('en-US');
+    const c = il.counts || {};
+    const meta = il.metadata || {};
+    md.push('## IL2CPP recovery');
+    md.push(`- Profile: **${(il.profile && il.profile.label) || 'stock'}** (\`${(il.profile && il.profile.id) || 'stock'}\`), decrypt mode \`${il.decryptMode}\``);
+    md.push(`- Metadata: IL2CPP v${meta.version ?? '?'}; valid before repair: ${meta.okBefore}, after: ${meta.okAfter}; repairs applied: ${(meta.repairs || []).length}${(meta.uncertain || []).length ? `; uncertain: ${meta.uncertain.length}` : ''}`);
+    const repairLabels = ((il.metadata && il.metadata.repairs) || []).map(x => {
+      if (typeof x === 'string') return x;
+      const code = x && x.code ? x.code : 'repair';
+      const detail = x && x.detail ? ` (${x.detail}${x.types ? `; ${x.types} type(s)` : ''})` : '';
+      return code + detail;
+    });
+    if (repairLabels.length) md.push(`- Repairs: ${repairLabels.slice(0, 12).join('; ')}${repairLabels.length > 12 ? '; ...' : ''}`);
+    md.push(`- Il2CppDumper: verdict **${il.verdict ? String(il.verdict).toUpperCase() : 'unknown'}**${il.verdictReasons && il.verdictReasons.length ? ` (${il.verdictReasons.join('; ')})` : ''}${il.analysisError ? `; analysis error: ${il.analysisError}` : ''}`);
+    md.push(`- Indexed: ${fmtN(c.types)} types, ${fmtN(c.methods)} methods, ${fmtN(c.fields)} fields, ${fmtN(c.properties)} properties, ${fmtN(c.images)} images, ${fmtN(c.lines)} dump lines (${fmtN(c.dumpBytes)} bytes)`);
+    if (il.decrypt && il.decrypt.wrapper) {
+      const w = il.decrypt.wrapper;
+      md.push(`- Wrapper: ${w.format} v${w.version}, ${fmtN(w.chunks)} chunks, ${fmtN(w.plainBytes)} plaintext bytes, cert SHA-256 \`${w.certSha256}\`, K_vm VM steps ${fmtN(w.kvmSteps)}`);
+    }
+    if (il.decrypt && il.decrypt.layer2) {
+      const l = il.decrypt.layer2;
+      md.push(`- GMW2 mapping: ${fmtN(l.tablesEmitted)} of ${fmtN(l.tableCount)} tables emitted (${fmtN(l.tablesEncrypted)} encrypted); ${fmtN(l.droppedCount)} rows / ${fmtN(l.droppedBytes)} bytes dropped as not mapped to stock v31; ${(l.notEmitted || []).length} tables not emitted; ${(l.absent || []).length} absent`);
+    }
+    if (il.files) {
+      for (const [role, f] of Object.entries(il.files)) {
+        if (f && f.rel) md.push(`- Output ${role}: \`${f.rel}\` (${fmtN(f.bytes)} bytes)`);
+      }
+    }
+    const unhandledBundles = R.entries.filter(e => /\.bundle$/i.test(e.path || '') && !['decoded', 'readable', 'container'].includes(e.status));
+    if (unhandledBundles.length) {
+      for (const e of unhandledBundles) md.push(`- Unhandled bundle: \`${e.path}\` (${e.status}, ${fmtN(e.size)} bytes${e.note ? ' — ' + e.note : ''})`);
+    }
+    md.push('- Limit: Il2CppDumper recovers metadata, type/method signatures and RVAs; IL2CPP method bodies are not decompiled to C# statements. `libil2cpp.so` is disassembled separately as AArch64.');
+    md.push('');
+  } else if (R.il2cpp && !R.il2cpp.ok) {
+    md.push('## IL2CPP recovery failed');
+    md.push(`- Stage: ${R.il2cpp.stage || 'unknown'} — ${R.il2cpp.error || 'unknown error'}`);
+    md.push('');
+  }
   if (R.classes.length) {
     md.push('## Classes');
+    if (R.counters.il2cppClasses) {
+      md.push('Ordered by importance: IL2CPP game types (Assembly-CSharp) first, then other app/third-party assemblies, Unity and system assemblies (compiler-generated helpers last within each); DEX Java classes next; native AArch64 images last.');
+      md.push('');
+    }
     const MAX_MD_METHODS = 200;
     for (const c of R.classes) {
       md.push(`- \`${c.name}\`${c.sourceFile ? ` (${c.sourceFile})` : ''} — ${c.methods.length} ${c.native ? 'functions' : 'methods'} — \`${c.rel}\``);
@@ -918,11 +1265,12 @@ function writeReports(R, summary, det) {
   md.push('## Readable sources');
   for (const s of R.sources) md.push(`- \`${s.rel}\` [${s.language}] ${s.lines} lines — ${s.title}${s.note ? ` — ${s.note}` : ''}`);
   md.push('');
-  if (R.entries.some(e => e.status === 'container' || e.status === 'skipped' || e.status === 'error')) {
-    md.push('## Containers and skipped items');
+  if (R.entries.some(e => e.status === 'container' || e.status === 'skipped' || e.status === 'error' || e.status === 'binary')) {
+    md.push('## Containers, skipped and binary items');
     for (const e of R.entries) {
       if (e.status === 'container') md.push(`- [container] \`${e.path}\` — ${e.entryCount ?? '?'} entries`);
       else if (e.status === 'skipped' || e.status === 'error') md.push(`- [${e.status}] \`${e.path}\` — ${e.note || e.error || ''}`);
+      else if (e.status === 'binary') md.push(`- [binary] \`${e.path}\` (${e.size} bytes) — ${e.note || 'binary resource, not decoded'}`);
     }
     md.push('');
   }
@@ -939,7 +1287,7 @@ function writeReports(R, summary, det) {
   }
   const mdText = md.join('\n') + '\n';
   writeOut(R.outDir, 'report.md', mdText);
-  return { report, md: mdText };
+  return { report, mdLines: countLines(mdText), jsonLines: countLines(jsonText) };
 }
 
 /**
@@ -983,8 +1331,8 @@ async function unobfuscate(req) {
     const texN = R.entries.filter(e => ['readable', 'decoded', 'symbols', 'strings', 'disassembled'].includes(e.status)).length;
     const shellN = R.entries.filter(e => /\.(sh|bash)$/i.test(e.path)).length;
     const jsN = R.entries.filter(e => /\.(js|mjs|cjs)$/i.test(e.path) && e.status === 'readable').length;
-    const dexClasses = R.classes.length - R.counters.nativeClasses;
-    const dexMethods = R.counters.methods - R.counters.nativeFunctions;
+    const dexClasses = R.classes.length - R.counters.nativeClasses - R.counters.il2cppClasses;
+    const dexMethods = R.counters.methods - R.counters.nativeFunctions - R.counters.il2cppMethods;
     const pngN = R.entries.filter(e => e.kind === 'png' && e.status === 'decoded').length;
     const pcmN = R.entries.filter(e => e.kind === 'pcm' && e.status === 'decoded').length;
     if (elfN) ev.push(`${elfN} ELF native binar${elfN === 1 ? 'y' : 'ies'} symbolised${R.counters.nativeFunctions ? ` and disassembled into ${R.counters.nativeFunctions} AArch64 functions` : ''}`);
@@ -1007,10 +1355,10 @@ async function unobfuscate(req) {
     detection: { kind, label: det.label, confidence: det.confidence, evidence: det.evidence || [] },
   });
   const written = writeReports(R, summary, det);
-  addSource(R, 'report.md', { title: 'report.md', language: 'markdown', kind: 'report', lines: countLines(written.md), note: 'run summary', virtual: 'report.md' });
+  addSource(R, 'report.md', { title: 'report.md', language: 'markdown', kind: 'report', lines: written.mdLines, note: 'run summary', virtual: 'report.md' });
   let jsonBytes = 0;
   try { jsonBytes = fs.statSync(path.join(outDir, 'report.json')).size; } catch (e) { /* noop */ }
-  R.sources.push({ rel: 'report.json', title: 'report.json', language: 'json', kind: 'report', bytes: jsonBytes, lines: countLines(fs.existsSync(path.join(outDir, 'report.json')) ? fs.readFileSync(path.join(outDir, 'report.json'), 'utf8') : ''), note: 'machine-readable report', virtual: 'report.json' });
+  R.sources.push({ rel: 'report.json', title: 'report.json', language: 'json', kind: 'report', bytes: jsonBytes, lines: written.jsonLines, note: 'machine-readable report', virtual: 'report.json' });
   R.counters.totalBytesOut += jsonBytes;
   summary.bytesOut = R.counters.totalBytesOut;
 
@@ -1024,6 +1372,7 @@ async function unobfuscate(req) {
     detection: summary.detection,
     engine: R.engine || null,
     manifest: R.manifest || null,
+    il2cpp: R.il2cpp || null,
     summary,
     metrics: {
       entries: summary.counts.entries,
@@ -1034,6 +1383,11 @@ async function unobfuscate(req) {
       dexMethods: summary.counts.dexMethods,
       nativeClasses: summary.counts.nativeClasses,
       nativeFunctions: summary.counts.nativeFunctions,
+      il2cppClasses: summary.counts.il2cppClasses,
+      il2cppTypes: summary.counts.il2cppTypes,
+      il2cppMethods: summary.counts.il2cppMethods,
+      il2cppFields: summary.counts.il2cppFields,
+      il2cppImages: summary.counts.il2cppImages,
       bytesIn: R.counters.totalBytesIn,
       bytesOut: R.counters.totalBytesOut,
       durationMs: summary.durationMs,
@@ -1277,7 +1631,7 @@ function searchOutputs(outDir, query, opts) {
     if (o.rel && rel !== o.rel) continue;
     let st;
     try { st = fs.statSync(f); } catch (e) { continue; }
-    if (st.size > 32 * 1024 * 1024) continue;
+    if (st.size > 64 * 1024 * 1024) continue;
     let text;
     try { text = fs.readFileSync(f, 'utf8'); } catch (e) { continue; }
     if (!text.toLowerCase().includes(needle)) continue;
