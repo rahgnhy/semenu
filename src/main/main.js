@@ -19,8 +19,9 @@ const { Worker } = require('worker_threads');
 const { SystemProvider } = require('./system');
 const net = require('./net');
 const { Updater } = require('./updater');
-const { extractIl2CppPayloads } = require('./il2cpp-extract');
+const { extractIl2CppPayloadsAsync } = require('./il2cpp-extract');
 const { decryptMetadata, isStockMetadata, IL2CPP_MAGIC } = require('./il2cpp-decrypt');
+const { isGmw1Wrapper, recoverGmwMetadata } = require('./il2cpp-gmw');
 const { validateMetadata, repairMetadata } = require('./il2cpp-metadata');
 const { createQuery, summarise } = require('./il2cpp-query');
 const { analyse: analyseDump, writeReports } = require('./il2cpp-report');
@@ -623,11 +624,13 @@ function registerIpc() {
     let libPath = '';
     let metaPath = '';
     let arch = '';
+    let gmwPath = '';
     try {
-      const found = extractIl2CppPayloads(apkPath, extractDir);
+      const found = await extractIl2CppPayloadsAsync(apkPath, extractDir);
       libPath = found.libPath;
       metaPath = found.metaPath;
       arch = found.arch;
+      gmwPath = found.gmwPath || '';
     } catch (e) {
       // Not a readable APK payload set: try the generic decoder so any game
       // type still produces files.
@@ -650,7 +653,28 @@ function registerIpc() {
     let metaToUse = metaPath;
     let decryptReport = null;
     if (!isStockMetadata(metaBuf)) {
-      if (xorKeyHex) {
+      if (isGmw1Wrapper(metaBuf)) {
+        // Gilla's GMW1 wrapper: cert-bound ChaCha20-Poly1305 around either stock
+        // v31 or GMW2 table layout. libgmw.so derives the key, the APK's v2
+        // signing certificate binds it, and libil2cpp.so supplies the GMW2 S-box.
+        try {
+          if (!gmwPath || !fs.existsSync(gmwPath)) {
+            throw new Error('metadata is GMW1-wrapped but libgmw.so is missing from lib/' + (arch || 'arm64-v8a') + ' in this APK');
+          }
+          const libBuf = fs.readFileSync(libPath);
+          const libGmw = fs.readFileSync(gmwPath);
+          const { data, report } = recoverGmwMetadata({ meta: metaBuf, lib: libBuf, libGmw, apkPath });
+          metaToUse = path.join(outDir, 'global-metadata.dec.dat');
+          fs.writeFileSync(metaToUse, data);
+          decryptReport = { mode: 'gmw', ...report };
+        } catch (e) {
+          return {
+            ok: false,
+            error: e.message,
+            outDir, extractDir, libPath, metaPath, gmwPath: gmwPath || null, encrypted: true,
+          };
+        }
+      } else if (xorKeyHex) {
         // legacy path: a plain repeating-XOR protector, key supplied by hand
         try {
           const keyBytes = Buffer.from(xorKeyHex.replace(/\s+/g, ''), 'hex');
@@ -726,8 +750,22 @@ function registerIpc() {
     let dumperLog = '';
     let registrationVa = 0;
     try {
-      const r = spawnSync(exe, [libPath, metaToUse, outDir], { cwd: il2cppToolPath(), windowsHide: true, encoding: 'utf8', timeout: 10 * 60 * 1000, maxBuffer: 1024 * 1024 * 64 });
+      // Async spawn: the dumper can run for half a minute on a large assembly,
+      // and a synchronous wait freezes the window long enough for Windows to
+      // declare the app hung and close it.
+      const r = await new Promise((resolve) => {
+        const child = spawn(exe, [libPath, metaToUse, outDir], { cwd: il2cppToolPath(), windowsHide: true });
+        let out = '', errOut = '';
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', d => { if (out.length < 64 * 1024 * 1024) out += d; });
+        child.stderr.on('data', d => { if (errOut.length < 16 * 1024 * 1024) errOut += d; });
+        const timer = setTimeout(() => { try { child.kill(); } catch (e) { /* noop */ } }, 10 * 60 * 1000);
+        child.on('error', error => { clearTimeout(timer); resolve({ error, stdout: out, stderr: errOut }); });
+        child.on('close', status => { clearTimeout(timer); resolve({ status, stdout: out, stderr: errOut }); });
+      });
       dumperLog = `${r.stdout || ''}${r.stderr || ''}`;
+      if (r.error) dumperLog += `\nspawn error: ${r.error.message}`;
       try { fs.writeFileSync(path.join(outDir, 'il2cppdumper.log'), dumperLog); } catch (e) { /* noop */ }
       const m = /MetadataRegistration\s*:\s*([0-9a-f]+)/i.exec(dumperLog);
       if (m) registrationVa = parseInt(m[1], 16);
@@ -777,10 +815,12 @@ function registerIpc() {
         extractDir,
         libPath,
         metaPath,
+        gmwPath: gmwPath || null,
         metadataPath: metaToUse,
         decryptedMetaPath: decryptedByUs ? decMetaPath : null,
         repairedMetaPath: repairReport && !decryptedByUs ? metaToUse : null,
         repairedInPlace: !!(repairReport && decryptedByUs),
+        decrypt: decryptReport || null,
         registrationVa,
         generatedAt: new Date().toISOString(),
       }, null, 2));
@@ -824,9 +864,19 @@ function registerIpc() {
       libPath,
       metaPath,
       metaToUse,
+      gmwPath: gmwPath || null,
       arch: arch || 'unknown',
       encrypted: !!decryptReport,
       decrypted: !!decryptReport,
+      detected: {
+        generic: false,
+        lib: libPath || 'not found',
+        metadata: metaPath || 'not found',
+        gmw: gmwPath || null,
+        arch: arch || 'unknown',
+        encrypted: !!decryptReport,
+        decryptMode: decryptReport ? decryptReport.mode : null,
+      },
       decrypt: decryptReport,
       metaReport: metaSummary,
       analysis,
@@ -1616,8 +1666,9 @@ async function bootstrap() {
     }, 3500);
   }
 
-  // Dumper generic-path smoke test (development): proves the IL2CPP tab still
-  // displays a non-IL2CPP APK using the generic decode result.
+  // Dumper smoke test (development): drives the real tab against an APK and
+  // prints what rendered. Passes for the generic path (non-IL2CPP APK) and for
+  // the IL2CPP path once dump.cs + analysis exist.
   const dumpsmokeArg = process.argv.find(a => a.startsWith('--dumpsmoke='));
   if (dumpsmokeArg) {
     const target = dumpsmokeArg.slice('--dumpsmoke='.length);
@@ -1630,7 +1681,7 @@ async function bootstrap() {
         await sleep(1400);
         await js(`window.SEMENU.app.activateTab('il2cpp-dumper'); true;`);
         await sleep(700);
-        out.run = await js(`(async () => { const res = await window.seMenu.il2cpp.dump({ apkPath: ${JSON.stringify(target)} }); if (res && res.ok) window.SEMENU.modules.il2cppDumper.open(res); return { ok: !!(res && res.ok), generic: !!(res && res.generic), error: res && res.error, files: res && res.files ? res.files.length : 0, engine: res && res.engine && res.engine.name, summary: res && res.genericSummary }; })()`);
+        out.run = await js(`(async () => { const res = await window.seMenu.il2cpp.dump({ apkPath: ${JSON.stringify(target)} }); if (res && res.ok) window.SEMENU.modules.il2cppDumper.open(res); return { ok: !!(res && res.ok), generic: !!(res && res.generic), error: res && res.error, files: res && res.files ? res.files.length : 0, engine: res && res.engine && res.engine.name, summary: res && res.genericSummary, arch: res && res.arch, decryptMode: res && res.decrypt && res.decrypt.mode, decryptProfile: res && res.decrypt && res.decrypt.profile && res.decrypt.profile.id, decrypt: res && res.decrypt ? { mode: res.decrypt.mode, inputSize: res.decrypt.inputSize, outputSize: res.decrypt.outputSize, counts: res.decrypt.counts, wrapper: res.decrypt.wrapper ? { chunks: res.decrypt.wrapper.chunks, steps: res.decrypt.wrapper.kvmSteps } : null } : null, verdict: res && res.analysis && res.analysis.verdict, verdictReasons: res && res.analysis && res.analysis.verdictReasons, analysisError: res && res.analysisError, outDir: res && res.outDir, log: res && res.log }; })()`);
         await sleep(1200);
         out.status = await js(`(() => { const s = document.getElementById('icd-status-text'); return s ? s.textContent : null; })()`);
         out.flow = await js(`Array.from(document.querySelectorAll('#icd-flow .icd-flow-step')).map(e => e.dataset.state + ':' + e.querySelector('.icd-flow-label').textContent + '=' + e.querySelector('.icd-flow-value').textContent)`);
@@ -1642,7 +1693,7 @@ async function bootstrap() {
         const img = await win.webContents.capturePage();
         out.screenshot = path.join(app.getPath('temp'), 'semenu-uismoke-dump.png');
         fs.writeFileSync(out.screenshot, img.toPNG());
-        out.ok = !!(out.run && out.run.ok && out.run.generic);
+        out.ok = !!(out.run && out.run.ok && (out.run.generic || (out.run.verdict && !out.run.analysisError)));
       } catch (e) {
         out.error = e && e.stack ? e.stack.split('\n').slice(0, 4).join(' ') : String(e);
       }

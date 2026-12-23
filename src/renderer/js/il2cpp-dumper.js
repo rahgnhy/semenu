@@ -397,7 +397,7 @@
         key: 'extract',
         label: 'Extract',
         state: 'ok',
-        value: `${res.arch || 'unknown'} · ${res.libPath ? '2 payloads' : '0 payloads'}`,
+        value: `${res.arch || 'unknown'} · ${res.libPath ? (res.gmwPath ? '3 payloads' : '2 payloads') : '0 payloads'}`,
       },
       {
         key: 'decrypt',
@@ -406,7 +406,9 @@
         value: d
           ? (d.mode === 'container'
             ? `container · seed ${String(d.headerSeed || '').slice(0, 8)}…`
-            : 'repeating XOR key')
+            : d.mode === 'gmw'
+              ? `GMW1 + GMW2 · ${fmtInt(d.counts && d.counts.typeDefinitions)} types`
+              : d.mode === 'xor' ? 'repeating XOR key' : String(d.mode || 'decrypted'))
           : 'stock metadata',
       },
       {
@@ -549,7 +551,9 @@
       ? ` Not IL2CPP - generic decode (${(res.engine && res.engine.name) || 'unknown engine'}).`
       : (d && d.mode === 'container'
         ? ` Decrypted container (seed ${d.headerSeed}, ${(d.counts && d.counts.typeDefinitions) || '?'} types).`
-        : (d && d.mode === 'xor' ? ' Decrypted with the supplied XOR key.' : ''));
+        : (d && d.mode === 'gmw'
+          ? ` Unwrapped GMW1/GMW2 (${(d.profile && d.profile.id) || 'Gilla'}, ${(d.counts && d.counts.typeDefinitions) || '?'} types).`
+          : (d && d.mode === 'xor' ? ' Decrypted with the supplied XOR key.' : '')));
     setState('done', `Done. ${(res.files || []).length} files generated.${extra}`);
     renderFlow(res);
     renderMetrics(res);
@@ -600,9 +604,12 @@
     const rows = [
       ['libil2cpp.so', det.lib || 'not found'],
       ['global-metadata.dat', det.metadata || 'not found'],
-      ['architecture', det.arch || 'unknown'],
-      ['metadata encrypted', det.encrypted ? 'yes - decrypted automatically' : 'no'],
     ];
+    if (det.gmw) rows.push(['libgmw.so', det.gmw]);
+    rows.push(
+      ['architecture', det.arch || 'unknown'],
+      ['metadata encrypted', det.encrypted ? `yes - decrypted automatically${det.decryptMode ? ' (' + det.decryptMode + ')' : ''}` : 'no'],
+    );
     const grid = h('div', { class: 'icd-detect-grid' });
     for (const [k, v] of rows) {
       grid.appendChild(h('div', { class: 'icd-detect-k', text: k }));
@@ -1054,8 +1061,68 @@
     return list;
   }
 
+  function gmwDecryptBlock(d) {
+    const body = h('div', { class: 'icd-stack' });
+    const w = d.wrapper || {};
+    const l2 = d.layer2 || {};
+    const rw = l2.rewrites || {};
+    const at = l2.attributes || {};
+    const tables = l2.tables || [];
+    const emitted = tables.filter(t => t.emitted);
+    const ops = w.kvmOps || {};
+    body.appendChild(kvGrid([
+      ['mode', 'gmw'],
+      ['profile', d.profile ? d.profile.id : '?'],
+      ['size', `${fmtSize(d.inputSize)} → ${fmtSize(d.outputSize)}`],
+      ['GMW1 wrapper', `${w.format || 'GMW1'} v${w.version} · ${w.chunks} chunk(s) · ${fmtSize(w.plainBytes)}`],
+      ['cipher', w.cipher || '?'],
+      ['K_vm', `${String(w.kvm || '?').slice(0, 16)}… · ${w.kvmSteps} VM steps · ${ops.sub0 || 0}+${ops.sub1 || 0} S-box · ${ops.rots || 0} rot`],
+      ['cert bind', `scheme ${w.certScheme || '?'} · ${w.certBytes || '?'} B · ${String(w.certSha256 || '?').slice(0, 16)}…`],
+      ['salt', w.salt || '?'],
+      ['GMW2 header', `seed ${l2.headerSeed || '?'} · ${l2.descriptorRows} descriptors · ${fmtSize(l2.headerBytes)}`],
+      ['GMW2 S-box', l2.sbox ? `${l2.sbox.va} (${l2.sbox.source}${l2.sbox.fileOffset != null ? ', file 0x' + Number(l2.sbox.fileOffset).toString(16) : ''})` : '?'],
+      ['tables emitted', `${emitted.length} of ${tables.length}`],
+      ['validation', l2.validation ? (l2.validation.ok ? 'valid on arrival' : `${l2.validation.issues.length} issue(s) left for repair`) : 'not checked'],
+    ]));
+    body.appendChild(h('div', { class: 'icd-inline-note' },
+      `Recovered exactly: ${fmtInt(rw.genericContainersRecovered)} generic container indexes, ${fmtInt(rw.enumParentIndex)} enum parent/element types, ${fmtInt(rw.attributeConstructorTokens)} attribute constructor tokens, ${fmtInt(rw.attributeNamedArgTypeIndexes)} named-argument type indexes.`));
+    if (at.blobs != null) {
+      body.appendChild(h('div', { class: 'icd-inline-note' },
+        `Attribute blobs: ${fmtInt(at.blobs)} over ${fmtInt(at.rangeRows)} range rows, ${fmtSize(at.dataBytes)}.${at.enumWidthNote ? ' ' + at.enumWidthNote : ''}`));
+    }
+    if (emitted.length) {
+      body.appendChild(dataTable(['section', 'table', 'rows', 'bytes', 'cipher', 'state'],
+        emitted.map(t => [
+          t.role,
+          'e' + t.index,
+          fmtInt(t.count),
+          fmtSize(t.bytes),
+          t.encrypted ? `seed ${String(t.seed || '').slice(0, 12)}…` : 'clear',
+          'emitted',
+        ])));
+    }
+    if ((l2.validation && l2.validation.issues || []).length) {
+      body.appendChild(dataTable(['severity', 'code', 'detail'],
+        l2.validation.issues.map(i => [i.severity, i.code, i.detail])));
+    }
+    if ((l2.notEmitted || []).length) {
+      body.appendChild(h('div', { class: 'icd-inline-note warn',
+        text: `Parsed but not emitted: ${l2.notEmitted.join(', ')}. The wrapper carries them; no stock-format mapping is proven, so they are left out rather than guessed.` }));
+    }
+    if ((l2.dropped || []).length) {
+      body.appendChild(h('div', { class: 'icd-inline-note',
+        text: `Unmapped wrapper rows: ${l2.dropped.map(x => `e${x.index} (${fmtSize(x.bytes)})`).join(', ')} - data that matches no stock v31 section.` }));
+    }
+    if ((l2.absent || []).length) {
+      body.appendChild(h('div', { class: 'icd-inline-note',
+        text: `Not present in this build: ${l2.absent.join(', ')}.` }));
+    }
+    return body;
+  }
+
   function decryptBlock(d) {
     if (!d) return null;
+    if (d.mode === 'gmw') return gmwDecryptBlock(d);
     const v = d.verification || null;
     const rec = d.recovered || null;
     const body = h('div', { class: 'icd-stack' });

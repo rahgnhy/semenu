@@ -3,7 +3,7 @@
 A compact liquid-glass utility console for Windows. Animated glass background,
 five workspaces, real measurements.
 
-![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.7-a78bfa)
+![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.8-a78bfa)
 
 ---
 
@@ -14,7 +14,7 @@ SE-MENU is a small floating glass window with five workspaces:
 | Tab | Contents |
 |---|---|
 | **OpenCode Reset Tokens** | launches the OpenCode Infinite launcher and resets its token state |
-| **Il2CppDumper** | IL2CPP metadata decrypt and repair, Il2CppDumper run, generic decode for non-IL2CPP APKs, dump index and search, naming analysis, run log |
+| **Il2CppDumper** | IL2CPP metadata decrypt and repair - container seeds and Gilla GMW1/GMW2 wrappers - Il2CppDumper run, generic decode for non-IL2CPP APKs, dump index and search, naming analysis, run log |
 | **Unobf** | deobfuscates and decompiles APK, DEX, JS, Lua, JSON, XML, ELF (including annotated AArch64 disassembly), .NET, scripts, PNG and PCM audio into separate readable files with a class/method explorer, chunked code viewer and literal search |
 | **Obf** | AST-level JavaScript obfuscation (light / medium / strong, sandbox-verified), Lua identifier renaming, and a self-decoding SMOB vault for every other file type |
 | **Settings** | Background animation picker with live previews, speed/intensity/blur/brightness/opacity/quality controls · UI scale, glass transparency and blur, accent colour, compact mode · updates and about |
@@ -30,13 +30,14 @@ npm start          # launch from source
 npm run selftest   # smoke checks + report
 npm run test:il2cpp -- --dump   # IL2CPP pipeline acceptance test
 npm run test:obf   # Unobf / Obf suite (real APKs when present, JS + Lua round trips)
+npm run test:gmw   # GMW1/GMW2 recovery tests on the Gilla build
 npm run dist       # build the installer and portable executable
 ```
 
 Pre-built binaries live in `dist/`:
 
-- `semenu-v1.0.7-Setup.exe` - NSIS installer
-- `semenu-v1.0.7.exe` - single-file portable build
+- `semenu-v1.0.8-Setup.exe` - NSIS installer
+- `semenu-v1.0.8.exe` - single-file portable build
 
 ## Background animations
 
@@ -79,7 +80,19 @@ For Unity games built with IL2CPP. Point it at an APK, or at an extracted
   is written; a section the container carries in a non-stock form is passed
   through and listed as not proven, never scored as verified. When no hypothesis
   passes, the pair is detached and the scores are reported instead of a guess.
-- **Repair** — container defects are corrected and logged: `genericContainerIndex`
+- **GMW1 / GMW2 (Gilla)** - metadata wrapped by libgmw.so is unwrapped in two
+  layers. The GMW1 header points at ChaCha20-Poly1305 chunks; the key is derived
+  by running libgmw.so's bytecode VM (K_vm), bound by HKDF to the SHA-256 of the
+  APK's v2/v3 signing certificate and the header salt. Every chunk tag and the
+  final tag must authenticate before anything is written. The inner GMW2 layer
+  is a 66-descriptor table store encrypted with a xorshift64 stream and an
+  S-box read from the matching libil2cpp.so; its tables are mapped to stock v31
+  sections, enum parent/element types and attribute blobs are translated, and
+  rows that match no stock section are listed as dropped rather than guessed.
+  `report.md` records the VM steps, K_vm, cert hash, table count and every
+  rewrite. Electron ships no native ChaCha20-Poly1305 cipher, so the AEAD has a
+  pure-JS RFC 8439 implementation that Node's native cipher cross-checks.
+- **Repair** - container defects are corrected and logged: `genericContainerIndex`
   restored to its stock slot, `elementTypeIndex` derived per enum from its own
   `value__`, `fieldRefs` retargeted or detached, `stringLiteral` widened from the
   container's 4-byte offset array to stock `{length, dataIndex}` pairs. Repair
@@ -167,6 +180,7 @@ src/
     updater.js   version compare, manifest parsing, resumable download, SHA-256, install
     il2cpp-extract.js     APK unzip and lib/metadata discovery
     il2cpp-decrypt.js     container S-box + seed recovery, section verify, convert
+    il2cpp-gmw.js         Gilla GMW1 wrapper (VM key, cert-bound ChaCha20-Poly1305) + GMW2 table layer -> stock v31
     il2cpp-metadata.js    v31 validator and repairer
     il2cpp-binary.js      ELF relocations and Il2CppType table
     il2cpp-dump-index.js  dump.cs index and cache

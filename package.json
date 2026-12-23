@@ -1,7 +1,7 @@
 {
   "name": "se-menu",
   "productName": "SE-MENU",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "SE-MENU — a compact liquid-glass utility console for Windows.",
   "main": "src/main/main.js",
   "author": "sside",
@@ -17,7 +17,8 @@
     "postinstall": "node scripts/install-fonts.js",
     "test:il2cpp": "node scripts/test-il2cpp-pipeline.js",
     "clean:dist": "node scripts/clean-dist.js",
-    "test:obf": "node scripts/test-obf-tools.js"
+    "test:obf": "node scripts/test-obf-tools.js",
+    "test:gmw": "node scripts/test-il2cpp-gmw.js"
   },
   "devDependencies": {
     "electron": "^33.4.11",

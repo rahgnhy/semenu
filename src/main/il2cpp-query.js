@@ -186,6 +186,7 @@ function createQuery(opts) {
       libPath: libPath && fs.existsSync(libPath) ? libPath : null,
       registrationVa,
       cacheDir: cacheDir(),
+      decrypt: manifest && manifest.decrypt ? manifest.decrypt : null,
     });
     const written = writeReports(report, outDir, { index, roleMap });
     return {

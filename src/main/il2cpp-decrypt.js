@@ -2057,4 +2057,5 @@ module.exports = {
   PROFILE_LIST,
   ORDER,
   ROLE,
+  STOCK_ORDER,
 };

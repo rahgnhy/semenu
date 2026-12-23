@@ -287,8 +287,8 @@ function buildRunLog(report, o) {
   /* A container-encrypted build is decrypted before any of the above runs. The
      decryption's own limits belong in the same log: a section carried through
      without a stock meaning is not a section that passed a check. */
-  const d = report.decrypt && report.decrypt.mode === 'container' ? report.decrypt : null;
-  if (d) {
+  const d = report.decrypt || null;
+  if (d && d.mode === 'container') {
     const vs = (d.verification && d.verification.sections) || [];
     steps.push({
       step: 'decrypt-metadata',
@@ -307,6 +307,28 @@ function buildRunLog(report, o) {
     for (const name of (d.absent || [])) {
       notChecked.push(`${name}: not present in this build's container.`);
     }
+  } else if (d && d.mode === 'gmw') {
+    const w = d.wrapper || {};
+    const l2 = d.layer2 || {};
+    const tables = l2.tables || [];
+    const emitted = tables.filter(t => t.emitted);
+    const rw = l2.rewrites || {};
+    const at = l2.attributes || {};
+    steps.push({
+      step: 'decrypt-metadata',
+      ok: true,
+      detail: `profile ${d.profile ? d.profile.id : '?'} (${d.profile ? d.profile.label : 'unknown'}); GMW1 wrapper: ${w.chunks} ChaCha20-Poly1305 chunk(s), ${(w.plainBytes || 0).toLocaleString('en-US')} B plaintext after VM key derivation (K_vm ${w.kvmSteps} steps in libgmw.so, bound to signing cert v2 ${String(w.certSha256 || '').slice(0, 16)}…); GMW2 layer: header seed ${l2.headerSeed} via S-box at ${l2.sbox ? l2.sbox.va : '?'} in libil2cpp.so, ${l2.descriptorRows} descriptors, ${emitted.length} tables emitted, ${(l2.dropped || []).length} carried rows without a stock section, ${(rw.attributeConstructorTokens || 0).toLocaleString('en-US')} attribute ctor tokens + ${(rw.attributeNamedArgTypeIndexes || 0)} named-arg type indexes rewritten, ${l2.validation && l2.validation.ok ? 'output structurally valid' : 'output has structural findings'}`,
+    });
+    for (const x of (l2.dropped || [])) {
+      notRecovered.push(`GMW2 row e${x.index} (${Number(x.bytes).toLocaleString('en-US')} B, ${Number(x.count).toLocaleString('en-US')} record(s)) is carried by the wrapper but matches no stock v31 section; it was not emitted.`);
+    }
+    for (const name of (l2.notEmitted || [])) {
+      notChecked.push(`${name}: carried by the GMW2 layer, parsed, but no stock v31 emitter consumes it.`);
+    }
+    for (const name of (l2.absent || [])) {
+      notChecked.push(`${name}: not present in this build's GMW2 tables.`);
+    }
+    if (at.enumWidthNote) notChecked.push(`attribute enum values: ${at.enumWidthNote}`);
   }
 
   return {
@@ -376,8 +398,8 @@ function toMarkdown(r) {
     push('');
   }
 
-  const d = r.decrypt && r.decrypt.mode === 'container' ? r.decrypt : null;
-  if (d) {
+  const d = r.decrypt || null;
+  if (d && d.mode === 'container') {
     const vs = (d.verification && d.verification.sections) || [];
     const scored = vs.filter(s => s.verified != null);
     push('## The container', '');
@@ -396,6 +418,36 @@ function toMarkdown(r) {
     }
     if ((d.notEmitted || []).length) push(`Parsed but not emitted (no stock mapping): ${d.notEmitted.map(n => '`' + n + '`').join(', ')}.`, '');
     if ((d.absent || []).length) push(`Not present in this build: ${d.absent.map(n => '`' + n + '`').join(', ')}.`, '');
+  } else if (d && d.mode === 'gmw') {
+    const w = d.wrapper || {};
+    const l2 = d.layer2 || {};
+    const tables = l2.tables || [];
+    const emitted = tables.filter(t => t.emitted);
+    const rw = l2.rewrites || {};
+    const at = l2.attributes || {};
+    push('## The Gilla wrapper', '');
+    push(`The metadata arrived wrapped in **${d.profile ? d.profile.id : '?'}** - ${d.profile ? d.profile.label : 'unknown profile'}. Two layers were removed before the dumper ran:`, '');
+    push(`**GMW1 wrapper.** ${w.format || 'GMW1'} v${w.version}, ${w.chunks} chunk(s) of up to ${(w.chunkSize || 0).toLocaleString('en-US')} B, ${(w.plainBytes || 0).toLocaleString('en-US')} B plaintext, cipher ${w.cipher || '?'}. Key derivation: ${w.kdf || '?'}. K_vm \`${w.kvm || '?'}\` was recovered by running libgmw.so's ${w.kvmSteps}-step VM (${w.kvmOps ? `${w.kvmOps.reads} reads, ${w.kvmOps.xors} xors, ${w.kvmOps.sub0 + w.kvmOps.sub1} S-box lookups, ${w.kvmOps.rots} rotates, ${w.kvmOps.stores} stores` : 'ops not reported'}). Cert binding: APK signing block scheme ${w.certScheme || '?'}, ${w.certBytes || '?'} B, SHA-256 \`${w.certSha256 || '?'}\`; header salt \`${w.salt || '?'}\`. Every chunk tag and the final tag authenticated (the unwrap throws otherwise).`, '');
+    push(`**GMW2 layer.** Header (${(l2.headerBytes || 0).toLocaleString('en-US')} B, ${l2.descriptorRows} descriptors) decrypted with seed \`${l2.headerSeed || '?'}\` and the 256-byte S-box at \`${l2.sbox ? l2.sbox.va : '?'}\` in ${l2.sbox ? l2.sbox.source : '?'}${l2.sbox && l2.sbox.fileOffset != null ? ` (file 0x${Number(l2.sbox.fileOffset).toString(16)})` : ''}. ${emitted.length} of ${tables.length} tables were emitted as stock v31 sections. ${l2.validation && l2.validation.ok ? 'The rebuilt metadata validates before repair.' : 'The rebuilt metadata has structural findings before repair.'}`, '');
+    if (l2.validation && Array.isArray(l2.validation.issues) && l2.validation.issues.length) {
+      push('| severity | code | detail |', '| --- | --- | --- |');
+      for (const i of l2.validation.issues) push(`| ${i.severity} | \`${i.code}\` | ${String(i.detail || '').replace(/\|/g, '\\|')} |`);
+      push('');
+    }
+    push('| rewrite | count |', '| --- | --- |');
+    push(`| enum typeDefs given System.Enum base + primitive element type | ${(rw.enumParentIndex || 0).toLocaleString('en-US')} |`);
+    push(`| generic containers recovered from owners | ${(rw.genericContainersRecovered || 0).toLocaleString('en-US')} |`);
+    push(`| attribute constructor tokens (0x60000000\\|(idx<<1)\\|1 to int32 method index) | ${(rw.attributeConstructorTokens || 0).toLocaleString('en-US')} |`);
+    push(`| attribute named-arg type indexes (byval type index to typeDef index) | ${(rw.attributeNamedArgTypeIndexes || 0).toLocaleString('en-US')} |`);
+    push('');
+    push(`Attribute data: ${(at.blobs || 0).toLocaleString('en-US')} blob(s) over ${(at.rangeRows || 0).toLocaleString('en-US')} range row(s), ${(at.dataBytes || 0).toLocaleString('en-US')} B, ${(at.constructors || 0).toLocaleString('en-US')} constructor token(s) rewritten, ${(at.namedArgTypeRewrites || 0).toLocaleString('en-US')} named-arg type index(es) rewritten. ${at.enumWidthNote || ''}`, '');
+    if ((l2.dropped || []).length) {
+      push('| row | records | bytes | why it is not in the output |', '| --- | --- | --- | --- |');
+      for (const x of l2.dropped) push(`| e${x.index} | ${Number(x.count).toLocaleString('en-US')} | ${Number(x.bytes).toLocaleString('en-US')} | carried by GMW2, matches no stock v31 section |`);
+      push('');
+    }
+    if ((l2.notEmitted || []).length) push(`Parsed but not emitted (no stock mapping): ${l2.notEmitted.map(n => '`' + n + '`').join(', ')}.`, '');
+    if ((l2.absent || []).length) push(`Not present in this build's GMW2 tables: ${l2.absent.map(n => '`' + n + '`').join(', ')}.`, '');
   }
 
   push('## What was not recovered', '');
