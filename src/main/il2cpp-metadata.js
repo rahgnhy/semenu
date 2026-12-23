@@ -734,12 +734,29 @@ function repairMetadata(buf, opts) {
       const fdTable = table(out, header, 'fields');
       let unresolvable = 0;
       let checkedEntries = 0;
+      /* When the table already stores Il2CppType indices (the stock shape),
+         map each one back to its type definition through byvalTypeIndex so
+         fieldStart + fieldIndex can still be checked. */
+      let typeDefByTypeIndex = null;
+      if (!looksLikeTypeDefs) {
+        typeDefByTypeIndex = new Map();
+        for (let t = 0; t < td.count; t++) {
+          const byval = out.readInt32LE(td.off + t * td.stride + 8);
+          if (byval >= 0 && !typeDefByTypeIndex.has(byval)) typeDefByTypeIndex.set(byval, t);
+        }
+      }
       for (let i = 0; i < n; i++) {
-        const typeIndex = looksLikeTypeDefs ? originalTypeDefIndex[i] : -1;
+        let typeDefIndex = -1;
+        if (looksLikeTypeDefs) {
+          typeDefIndex = originalTypeDefIndex[i];
+        } else if (typeDefByTypeIndex) {
+          const v = out.readInt32LE(fdRef.off + i * fdRef.stride);
+          if (typeDefByTypeIndex.has(v)) typeDefIndex = typeDefByTypeIndex.get(v);
+        }
         const fieldIndex = out.readInt32LE(fdRef.off + i * fdRef.stride + 4);
         checkedEntries++;
-        if (!looksLikeTypeDefs || typeIndex < 0 || typeIndex >= td.count) { unresolvable++; continue; }
-        const fieldStart = out.readInt32LE(td.off + typeIndex * td.stride + 32);
+        if (typeDefIndex < 0 || typeDefIndex >= td.count) { unresolvable++; continue; }
+        const fieldStart = out.readInt32LE(td.off + typeDefIndex * td.stride + 32);
         const at = fieldStart + fieldIndex;
         if (fieldStart < 0 || at < 0 || at >= fdTable.count) unresolvable++;
       }

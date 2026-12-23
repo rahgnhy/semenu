@@ -20,16 +20,19 @@
                             info = "GillaMetaWrap v1")
 
    GMW2 (the GMW1 plaintext):
-     a 0x318-byte encrypted header of 66 {count, offset, size} descriptors,
-     then tables encrypted with a xorshift64 keystream plus an S-box read from
+     an encrypted header of {count, offset, size} or {size, offset, count}
+     descriptors (66 rows in the older build, 116 in the newer one), then
+     tables encrypted with a xorshift64 keystream plus an S-box read from
      libil2cpp.so. Table offsets carry a per-table bias; encrypted tables use
      per-table seeds. Rows are stock IL2CPP v31 structures with narrowed index
      fields, so the converter widens them back into stock v31 sections.
 
-   Both profiles are pinned to the observed Gilla build. Every step that
-   depends on a pinned constant checks the data it produces; if a check fails
-   the converter throws with the files and bytes that disagreed, never a
-   partial or guessed metadata file.
+   Both layers validate every build-specific constant against the data it
+   produces (header shape, row strides, physical ranges, empty rows). Build
+   specific VM addresses, S-boxes, biases and seeds live in the profile entries
+   below; the GMW1 VM layout itself is discovered from libgmw.so's .rodata.
+   If a check fails the converter throws with the files and bytes that disagreed,
+   never a partial or guessed metadata file.
    ========================================================================== */
 'use strict';
 
@@ -49,17 +52,6 @@ const GMW1_PROFILE = {
   tagSize: 16,
   infoCtx: 'GillaMetaWrap cert-bind v1',
   infoSubkey: 'GillaMetaWrap v1',
-  /* libgmw.so read-only image (VA == file offset for this 25,000-byte lib;
-     addresses are read through the ELF program headers, not assumed). */
-  vm: {
-    keyTable: { va: 0xd50, size: 16 },
-    jumpTable: { va: 0x12a4, size: 24 },
-    jumpBase: 0x12a4,
-    program: { va: 0x12bc, size: 0x905 },
-    sub0: { va: 0x1bc4, size: 256 },
-    sub1: { va: 0x1cc4, size: 256 },
-    opMap: { va: 0x1dc4, size: 256 },
-  },
 };
 
 function isGmw1Wrapper(meta) {
@@ -166,15 +158,183 @@ function readApkSigningCert(apkPath) {
 function readRegion(lib, info, region, name) {
   const off = info.vaddrToOff(region.va);
   if (!(off >= 0) || off + region.size > lib.length) {
-    throw new Error(`GMW1 VM profile: ${name} at VA 0x${region.va.toString(16)} (${region.size} B) is not backed by libgmw.so — libgmw.so does not match the pinned profile`);
+    throw new Error(`GMW1 VM: ${name} at VA 0x${region.va.toString(16)} (${region.size} B) is not backed by libgmw.so`);
   }
   return lib.subarray(off, off + region.size);
 }
 
+/* The VM data block sits at the end of libgmw.so .rodata: a 24-byte jump table
+   immediately before a region made of one 0x908-byte program and three 256-byte
+   lookup tables (two substitution permutations and an op map), in build-specific
+   order. The 16-byte instruction key table is one of the two 16-byte slots next
+   to the ChaCha sigma. Everything is discovered from .rodata and proven by
+   simulating the candidates. */
+const GMW1_VM = {
+  sigma: Buffer.from('expand 32-byte k', 'latin1'),
+  programSize: 0x908,
+  tableSize: 0x100,
+  jumpTableSize: 24,
+};
+
+function findPermWindows(lib, ro) {
+  const out = [];
+  const end = ro.offset + ro.size;
+  for (let o = ro.offset; o + 0x100 <= end; o++) {
+    const seen = new Uint8Array(256);
+    let ok = true;
+    for (let i = 0; i < 0x100; i++) {
+      const v = lib[o + i];
+      if (seen[v]) { ok = false; break; }
+      seen[v] = 1;
+    }
+    if (ok) out.push({ va: ro.addr + (o - ro.offset), size: 0x100 });
+  }
+  return out;
+}
+
+function findOpMapWindows(lib, ro) {
+  const out = [];
+  const end = ro.offset + ro.size;
+  for (let o = ro.offset; o + 0x100 <= end; o++) {
+    const seen = new Uint8Array(8);
+    let ok = true;
+    for (let i = 0; i < 0x100; i++) {
+      const v = lib[o + i];
+      if (v > 7) { ok = false; break; }
+      seen[v] = 1;
+    }
+    if (ok && seen.every(Boolean)) out.push({ va: ro.addr + (o - ro.offset), size: 0x100 });
+  }
+  return out;
+}
+
+function discoverGmw1Vm(libGmw, info) {
+  const ro = (info.sections || []).find(s => s && s.name === '.rodata');
+  if (!ro || !(ro.size > 0)) throw new Error('GMW1 VM: libgmw.so has no .rodata section');
+  const end = ro.offset + ro.size;
+  const roVaEnd = ro.addr + ro.size;
+  const sigma = [];
+  for (let at = ro.offset; at + GMW1_VM.sigma.length <= end;) {
+    const idx = libGmw.indexOf(GMW1_VM.sigma, at);
+    if (idx < 0 || idx + GMW1_VM.sigma.length > end) break;
+    sigma.push(idx);
+    at = idx + 1;
+  }
+  if (sigma.length !== 1) {
+    throw new Error('GMW1 VM: expected exactly one ChaCha sigma in libgmw.so .rodata, found ' + sigma.length);
+  }
+  const sigmaVa = ro.addr + (sigma[0] - ro.offset);
+  const perms = findPermWindows(libGmw, ro);
+  const opMaps = findOpMapWindows(libGmw, ro);
+  if (perms.length !== 2) {
+    throw new Error('GMW1 VM: expected exactly 2 substitution tables (256-byte permutations) in libgmw.so .rodata, found ' + perms.length);
+  }
+  if (opMaps.length !== 1) {
+    throw new Error('GMW1 VM: expected exactly 1 op map (256-byte 0..7 table) in libgmw.so .rodata, found ' + opMaps.length);
+  }
+  const regionSize = GMW1_VM.programSize + 3 * GMW1_VM.tableSize;
+  const regionVa = roVaEnd - regionSize;
+  if (regionVa < ro.addr) throw new Error('GMW1 VM: .rodata is too small to hold the VM data region');
+  if (sigmaVa < ro.addr || sigmaVa + 16 > regionVa) {
+    throw new Error('GMW1 VM: ChaCha sigma at VA 0x' + sigmaVa.toString(16) + ' is not before the VM data region at 0x' + regionVa.toString(16));
+  }
+  const blocks = [
+    { kind: 'substitution table A', ...perms[0] },
+    { kind: 'substitution table B', ...perms[1] },
+    { kind: 'op map', ...opMaps[0] },
+  ].sort((a, b) => a.va - b.va);
+  for (const b of blocks) {
+    if (b.va < regionVa || b.va + b.size > roVaEnd) {
+      throw new Error('GMW1 VM: ' + b.kind + ' at VA 0x' + b.va.toString(16) + ' lies outside the VM data region 0x' + regionVa.toString(16) + '..0x' + roVaEnd.toString(16));
+    }
+  }
+  const gaps = [];
+  let cur = regionVa;
+  for (const b of blocks) {
+    if (b.va < cur) throw new Error('GMW1 VM: ' + b.kind + ' at VA 0x' + b.va.toString(16) + ' overlaps another VM table');
+    if (b.va > cur) gaps.push({ va: cur, size: b.va - cur });
+    cur = b.va + b.size;
+  }
+  if (cur < roVaEnd) gaps.push({ va: cur, size: roVaEnd - cur });
+  if (gaps.length !== 1 || gaps[0].size !== GMW1_VM.programSize) {
+    const detail = gaps.length ? gaps.map(g => g.size + ' B at 0x' + g.va.toString(16)).join(', ') : 'none';
+    throw new Error('GMW1 VM: expected one ' + GMW1_VM.programSize + '-byte program gap between the VM tables, found ' + detail);
+  }
+  const sub0 = { va: perms[0].va, size: 0x100 };
+  const sub1 = { va: perms[1].va, size: 0x100 };
+  const opMap = { va: opMaps[0].va, size: 0x100 };
+  const jumpTable = { va: regionVa - GMW1_VM.jumpTableSize, size: GMW1_VM.jumpTableSize };
+  if (jumpTable.va < ro.addr) throw new Error('GMW1 VM: jump table at VA 0x' + jumpTable.va.toString(16) + ' falls before .rodata');
+  const program = { va: gaps[0].va, size: GMW1_VM.programSize };
+  const keyCandidates = [];
+  for (const va of [sigmaVa - 16, sigmaVa + 16]) {
+    if (va >= ro.addr && va + 16 <= regionVa) keyCandidates.push({ va, size: 16 });
+  }
+  if (!keyCandidates.length) {
+    throw new Error('GMW1 VM: no 16-byte key table slot next to the sigma at VA 0x' + sigmaVa.toString(16));
+  }
+  return { sigmaVa, regionVa, keyCandidates, jumpTable, program, sub0, sub1, opMap };
+}
+
+function runGmw1Vm(libGmw, info, layout) {
+  const keyTab = readRegion(libGmw, info, layout.keyTable, 'key table');
+  const jumpTab = readRegion(libGmw, info, layout.jumpTable, 'jump table');
+  const prog = readRegion(libGmw, info, layout.program, 'program');
+  const sub0 = readRegion(libGmw, info, layout.sub0, 'substitution table A');
+  const sub1 = readRegion(libGmw, info, layout.sub1, 'substitution table B');
+  const opMap = readRegion(libGmw, info, layout.opMap, 'op map');
+  const jt = [];
+  for (let i = 0; i < 6; i++) jt.push(jumpTab.readInt32LE(i * 4));
+  const V = new Uint8Array(8);
+  const OUT = new Uint8Array(32);
+  const ops = { reads: 0, xors: 0, sub0: 0, sub1: 0, rots: 0, stores: 0, invalid: 0 };
+  let steps = 0;
+  let halted = false;
+  for (let x8 = 0; x8 + 4 <= prog.length; x8 += 4) {
+    steps++;
+    const b0 = prog[x8] ^ keyTab[x8 & 0xc];
+    const b1 = prog[x8 + 1] ^ keyTab[(x8 + 1) & 0xd];
+    const b2 = prog[x8 + 2] ^ keyTab[(x8 + 2) & 0xe];
+    const b3 = prog[x8 + 3] ^ keyTab[(x8 + 3) & 0xf];
+    const op = opMap[b0 & 0xff];
+    if (op === 7) { halted = true; break; }
+    if (op === 1) {
+      if (b1 <= 5 && b2 <= 0x1f && b3 <= 7) {
+        const va = layout.jumpTable.va + jt[b1] + b2;
+        const off = info.vaddrToOff(va);
+        if (!(off >= 0) || off >= libGmw.length) ops.invalid++;
+        else { V[b3] = libGmw[off]; ops.reads++; }
+      } else ops.invalid++;
+    } else if (op === 2) {
+      if (b1 <= 7 && b2 <= 7 && b3 <= 7) { V[b3] = V[b1] ^ V[b2]; ops.xors++; }
+      else ops.invalid++;
+    } else if (op === 3) {
+      if (b1 <= 7 && b3 <= 7) { V[b3] = sub0[V[b1]]; ops.sub0++; }
+      else ops.invalid++;
+    } else if (op === 4) {
+      if (b1 <= 7 && b3 <= 7) { V[b3] = sub1[V[b1]]; ops.sub1++; }
+      else ops.invalid++;
+    } else if (op === 5) {
+      if (b1 <= 7 && b3 <= 7) {
+        const r = b2 & 7;
+        V[b3] = r === 0 ? V[b1] : (((V[b1] << r) | (V[b1] >>> (8 - r))) & 0xff);
+        ops.rots++;
+      } else ops.invalid++;
+    } else if (op === 6) {
+      if (b1 <= 0x1f && b2 <= 7) { OUT[b1] = V[b2]; ops.stores++; }
+      else ops.invalid++;
+    } else ops.invalid++;
+  }
+  return { key: Buffer.from(OUT), steps, halted, invalid: ops.invalid, ops };
+}
+
 /**
- * Execute the libgmw.so bytecode VM and return the 32-byte K_vm.
- * The VM has 8 byte registers and 32 output bytes; instruction bytes are XORed
- * with a repeating 16-byte key table and dispatched through a 256-byte op map.
+ * Discover the libgmw.so bytecode VM layout from .rodata, execute it and return
+ * the 32-byte K_vm. The VM has 8 byte registers and 32 output bytes; instruction
+ * bytes are XORed with a repeating 16-byte key table and dispatched through a
+ * 256-byte op map. The key table slot, table order, program gap and jump table
+ * are derived per build and the winning slot must halt on the program's final
+ * instruction with zero invalid operand encodings.
  * @param {Buffer} libGmw
  */
 function deriveGmw1Key(libGmw) {
@@ -182,57 +342,59 @@ function deriveGmw1Key(libGmw) {
   try { info = parseElf(libGmw); }
   catch (e) { throw new Error('libgmw.so is not a readable ELF: ' + e.message); }
   if (info.header && info.header.machine !== 0xb7) throw new Error('libgmw.so is not AArch64 (e_machine ' + Number(info.header && info.header.machine).toString(16) + ')');
-  const vmp = GMW1_PROFILE.vm;
-  const keyTab = readRegion(libGmw, info, vmp.keyTable, 'key table');
-  const jumpTab = readRegion(libGmw, info, vmp.jumpTable, 'jump table');
-  const prog = readRegion(libGmw, info, vmp.program, 'program');
-  const sub0 = readRegion(libGmw, info, vmp.sub0, 'substitution table A');
-  const sub1 = readRegion(libGmw, info, vmp.sub1, 'substitution table B');
-  const opMap = readRegion(libGmw, info, vmp.opMap, 'op map');
-  const jt = [];
-  for (let i = 0; i < 6; i++) jt.push(jumpTab.readInt32LE(i * 4));
-  const V = new Uint8Array(8);
-  const OUT = new Uint8Array(32);
-  const pbyte = (i) => (i < prog.length ? prog[i] : 0);
-  const counts = { steps: 0, reads: 0, xors: 0, sub0: 0, sub1: 0, rots: 0, stores: 0 };
-  let halted = false;
-  outer:
-  for (let x8 = 0; x8 < prog.length; x8 += 4) {
-    const b0 = pbyte(x8) ^ keyTab[x8 & 0xc];
-    const b1 = pbyte(x8 + 1) ^ keyTab[(x8 + 1) & 0xd];
-    const b2 = pbyte(x8 + 2) ^ keyTab[(x8 + 2) & 0xe];
-    const b3 = pbyte(x8 + 3) ^ keyTab[(x8 + 3) & 0xf];
-    const op = opMap[b0 & 0xff];
-    counts.steps++;
-    if (op === 7) { halted = true; break outer; }
-    if (op === 1) {
-      if (b1 <= 5 && b2 <= 0x1f && b3 <= 7) {
-        const va = vmp.jumpBase + jt[b1] + b2;
-        const off = info.vaddrToOff(va);
-        if (!(off >= 0) || off >= libGmw.length) throw new Error('GMW1 VM data read at 0x' + va.toString(16) + ' leaves libgmw.so');
-        V[b3] = libGmw[off];
-        counts.reads++;
-      }
-    } else if (op === 2) {
-      if (b1 <= 7 && b2 <= 7 && b3 <= 7) { V[b3] = V[b1] ^ V[b2]; counts.xors++; }
-    } else if (op === 3) {
-      if (b1 <= 7 && b3 <= 7) { V[b3] = sub0[V[b1]]; counts.sub0++; }
-    } else if (op === 4) {
-      if (b1 <= 7 && b3 <= 7) { V[b3] = sub1[V[b1]]; counts.sub1++; }
-    } else if (op === 5) {
-      if (b1 <= 7 && b3 <= 7) {
-        const r = b2 & 7;
-        V[b3] = r === 0 ? V[b1] : (((V[b1] << r) | (V[b1] >>> (8 - r))) & 0xff);
-        counts.rots++;
-      }
-    } else if (op === 6) {
-      if (b1 <= 0x1f && b2 <= 7) { OUT[b1] = V[b2]; counts.stores++; }
+  const discovered = discoverGmw1Vm(libGmw, info);
+  const lastStep = discovered.program.size / 4;
+  const accepted = [];
+  const failures = [];
+  for (const keyTable of discovered.keyCandidates) {
+    const layout = {
+      keyTable,
+      jumpTable: discovered.jumpTable,
+      program: discovered.program,
+      sub0: discovered.sub0,
+      sub1: discovered.sub1,
+      opMap: discovered.opMap,
+    };
+    let run;
+    try { run = runGmw1Vm(libGmw, info, layout); }
+    catch (e) { failures.push('slot 0x' + keyTable.va.toString(16) + ': ' + e.message); continue; }
+    if (run.halted && run.invalid === 0 && run.steps === lastStep) {
+      accepted.push({ layout, run });
+    } else {
+      const why = run.halted
+        ? (run.invalid ? run.invalid + ' invalid instruction(s)' : 'halted at step ' + run.steps + ' instead of ' + lastStep)
+        : 'did not halt within ' + discovered.program.size + ' B';
+      failures.push('slot 0x' + keyTable.va.toString(16) + ': ' + why);
     }
   }
-  if (!halted) {
-    throw new Error('libgmw.so VM did not reach its halt opcode within the pinned ' + prog.length + '-byte program (libgmw.so does not match the GMW1 profile)');
+  if (accepted.length !== 1) {
+    throw new Error('GMW1 VM: expected one key table next to the sigma at VA 0x' + discovered.sigmaVa.toString(16) +
+      ' to run the ' + discovered.program.size + '-byte program cleanly, accepted ' + accepted.length +
+      (failures.length ? ' (' + failures.join('; ') + ')' : ''));
   }
-  return { key: Buffer.from(OUT), steps: counts.steps, ops: counts };
+  const { layout, run } = accepted[0];
+  return {
+    key: run.key,
+    steps: run.steps,
+    ops: {
+      reads: run.ops.reads,
+      xors: run.ops.xors,
+      sub0: run.ops.sub0,
+      sub1: run.ops.sub1,
+      rots: run.ops.rots,
+      stores: run.ops.stores,
+    },
+    layout: {
+      sigmaVa: discovered.sigmaVa,
+      keyTableVa: layout.keyTable.va,
+      jumpTableVa: layout.jumpTable.va,
+      programVa: layout.program.va,
+      programBytes: layout.program.size,
+      sub0Va: layout.sub0.va,
+      sub1Va: layout.sub1.va,
+      opMapVa: layout.opMap.va,
+    },
+  };
 }
 
 function hkdfSha256(ikm, salt, info, len) {
@@ -477,6 +639,7 @@ function unwrapGmw1(meta, libGmw, certDer) {
       kvm: vm.key.toString('hex'),
       kvmSteps: vm.steps,
       kvmOps: vm.ops,
+      kvmLayout: vm.layout,
       cipher: 'ChaCha20-Poly1305 (16-byte tag per chunk, final tag over empty plaintext)',
       kdf: 'HKDF-SHA256(K_vm, salt=sha256(cert DER), "' + GMW1_PROFILE.infoCtx + '") -> HKDF-SHA256(ctx, salt=header salt, "' + GMW1_PROFILE.infoSubkey + '")',
       ms: Date.now() - t0,
@@ -544,6 +707,65 @@ const GMW2_PROFILE = {
   emptyDescriptors: [0, 15, 43],
 };
 
+/* Newer Gilla builds (Unity 6000.5) use a 116-row header with the descriptor
+   fields ordered {size, off, count}, a different header seed and S-box VA, and
+   a larger set of narrowed tables (including a populated fieldRefs table). */
+const GMW2_PROFILE_V2 = {
+  id: 'gilla-gmw2-v2',
+  label: 'Gilla GMW2 metadata layer v2 (xorshift64 + S-box table cipher, 116 descriptor rows)',
+  headerSize: 0x570,
+  descriptors: 116,
+  descriptorCount: 116,
+  descriptorLayout: 'size-off-count',
+  headerSeed: 0x14610601a8afeb00n,
+  sboxVa: 0x192b9a3,
+  raw: {
+    0: -0x29c, 23: -0x1d60, 36: -0x1fac, 37: 0x1bc0, 38: 0x5e8,
+    44: 0x1634, 46: -0x1c6c, 48: 0x824, 74: -0x13b8, 82: -0x244,
+    84: 0x27c, 94: 0x730, 97: 0x1aa4, 98: 0x1160, 102: 0x728,
+    106: 0x1578, 107: -0x1d50, 115: -0x894,
+  },
+  encrypted: {
+    1: { bias: 0x324, seed: 0x0bb8457636cc54a4n },
+    6: { bias: 0xdf8, seed: 0x466d69c9dcaac3ebn },
+    21: { bias: -0xb0c, seed: 0x0ff391d79de076e8n },
+    33: { bias: -0xed8, seed: 0x949a7dc0785abedbn },
+    73: { bias: -0x1990, seed: 0x306cd1029f72a101n },
+    87: { bias: -0x1604, seed: 0x39a0666587626151n },
+    105: { bias: -0x18f0, seed: 0x1aa0a41290421a48n },
+  },
+  tables: {
+    0: { role: 'interfaceOffsets', gmwStride: 6, stockStride: 8 },
+    1: { role: 'stringLiteralData', gmwStride: 1, stockStride: 1 },
+    6: { role: 'fields', gmwStride: 10, stockStride: 12 },
+    21: { role: 'assemblies', gmwStride: 68, stockStride: 64 },
+    23: { role: 'genericParameterConstraints', gmwStride: 2, stockStride: 4 },
+    33: { role: 'stringLiteral', gmwStride: 4, stockStride: 8, note: 'u32 offsets into stringLiteralData -> stock {length, dataIndex}' },
+    36: { role: 'fieldAndParameterDefaultValueData', gmwStride: 1, stockStride: 1 },
+    37: { role: 'images', gmwStride: 36, stockStride: 40 },
+    38: { role: 'interfaces', gmwStride: 2, stockStride: 4 },
+    44: { role: 'fieldMarshaledSizes', gmwStride: 10, stockStride: 12 },
+    46: { role: 'parameters', gmwStride: 10, stockStride: 12 },
+    48: { role: 'attributeData', gmwStride: 1, stockStride: 1, note: 'blobs translated to stock v29+ attribute layout' },
+    73: { role: 'string', gmwStride: 1, stockStride: 1 },
+    74: { role: 'events', gmwStride: 22, stockStride: 24 },
+    82: { role: 'fieldRefs', gmwStride: 6, stockStride: 8, note: 'narrowed {u16 typeIndex, u32 fieldIndex} widened to stock v31 8-byte rows' },
+    84: { role: 'typeDefinitions', gmwStride: 66, stockStride: 88 },
+    87: { role: 'methods', gmwStride: 30, stockStride: 36 },
+    94: { role: 'genericParameters', gmwStride: 14, stockStride: 16 },
+    97: { role: 'parameterDefaultValues', gmwStride: 10, stockStride: 12 },
+    98: { role: 'fieldDefaultValues', gmwStride: 10, stockStride: 12 },
+    102: { role: 'attributeDataRange', gmwStride: 8, stockStride: 8, note: 'ctor tokens rewritten from 0x60000000|(idx<<1)|1 to int32 method index' },
+    105: { role: 'properties', gmwStride: 20, stockStride: 20 },
+    106: { role: 'vtableMethods', gmwStride: 4, stockStride: 4 },
+    107: { role: 'genericContainers', gmwStride: 9, stockStride: 16 },
+    115: { role: 'nestedTypes', gmwStride: 4, stockStride: 4 },
+  },
+  emptyDescriptors: [29, 50, 62],
+};
+
+const GMW2_PROFILES = [GMW2_PROFILE, GMW2_PROFILE_V2];
+
 const ELF_CACHE = new WeakMap();
 function elfFor(lib) {
   let info = ELF_CACHE.get(lib);
@@ -554,18 +776,18 @@ function elfFor(lib) {
   return info;
 }
 
-function readGmw2Sbox(lib) {
+function readGmw2Sbox(lib, profile) {
   let off;
-  try { off = elfFor(lib).vaddrToOff(GMW2_PROFILE.sboxVa); }
+  try { off = elfFor(lib).vaddrToOff(profile.sboxVa); }
   catch (e) { throw new Error('libil2cpp.so is not a readable ELF: ' + e.message); }
   if (!(off >= 0) || off + 256 > lib.length) {
-    throw new Error('GMW2 S-box VA 0x' + GMW2_PROFILE.sboxVa.toString(16) + ' is not mapped in libil2cpp.so (pinned profile does not match this build)');
+    throw new Error('GMW2 S-box VA 0x' + profile.sboxVa.toString(16) + ' (' + profile.id + ') is not mapped in libil2cpp.so (profile does not match this build)');
   }
   const sbox = Buffer.from(lib.subarray(off, off + 256));
   const seen = new Uint8Array(256);
   let ok = true;
   for (const b of sbox) { if (seen[b]) { ok = false; break; } seen[b] = 1; }
-  if (!ok) throw new Error('bytes at libil2cpp.so 0x' + GMW2_PROFILE.sboxVa.toString(16) + ' are not a 256-byte permutation (GMW2 S-box VA does not match this build)');
+  if (!ok) throw new Error('bytes at libil2cpp.so 0x' + profile.sboxVa.toString(16) + ' (' + profile.id + ') are not a 256-byte permutation (GMW2 S-box VA does not match this build)');
   return sbox;
 }
 
@@ -589,66 +811,128 @@ function gmw2Decrypt(data, seed, sbox) {
   return out;
 }
 
-function readDescriptors(header) {
+function readDescriptors(header, profile) {
   const desc = [];
-  for (let i = 0; i < GMW2_PROFILE.descriptors; i++) {
-    desc.push({
-      index: i,
-      count: header.readUInt32LE(i * 12),
-      off: header.readUInt32LE(i * 12 + 4),
-      size: header.readUInt32LE(i * 12 + 8),
-    });
+  const order = profile.descriptorLayout === 'size-off-count' ? ['size', 'off', 'count'] : ['count', 'off', 'size'];
+  for (let i = 0; i < profile.descriptors; i++) {
+    const d = { index: i };
+    for (let k = 0; k < 3; k++) d[order[k]] = header.readUInt32LE(i * 12 + k * 4);
+    desc.push(d);
   }
   return desc;
 }
 
-function biasOf(i) {
-  if (GMW2_PROFILE.encrypted[i]) return GMW2_PROFILE.encrypted[i].bias;
-  if (GMW2_PROFILE.raw[i] !== undefined) return GMW2_PROFILE.raw[i];
+function biasOf(profile, i) {
+  if (profile.encrypted[i]) return profile.encrypted[i].bias;
+  if (profile.raw[i] !== undefined) return profile.raw[i];
   return null;
+}
+
+function evaluateGmw2Profile(unwrapped, lib, profile) {
+  if (!Buffer.isBuffer(unwrapped) || unwrapped.length <= profile.headerSize) {
+    return { ok: false, problems: ['buffer is too short for the ' + profile.id + ' GMW2 header (' + profile.headerSize + ' B)'], header: null, sbox: null, desc: [], profile };
+  }
+  let sbox;
+  try { sbox = readGmw2Sbox(lib, profile); }
+  catch (e) { return { ok: false, problems: [e.message], header: null, sbox: null, desc: [], profile }; }
+  const header = gmw2Decrypt(unwrapped.subarray(0, profile.headerSize), profile.headerSeed, sbox);
+  const desc = readDescriptors(header, profile);
+  const problems = [];
+  for (const i of profile.emptyDescriptors) {
+    if (desc[i].count !== 0 || desc[i].size !== 0) {
+      problems.push('descriptor ' + i + ' should be empty but is ' + desc[i].count + '/' + desc[i].size + ' B');
+    }
+  }
+  const mapped = new Set([...Object.keys(profile.raw), ...Object.keys(profile.encrypted)].map(Number));
+  for (const i of mapped) {
+    const d = desc[i];
+    const t = profile.tables[i];
+    if (!t) { problems.push('descriptor ' + i + ' has no profile role'); continue; }
+    if (t.gmwStride > 1 && d.size !== d.count * t.gmwStride) {
+      problems.push('descriptor ' + i + ' (' + t.role + '): ' + d.count + ' rows x ' + t.gmwStride + ' B != ' + d.size + ' B');
+    }
+    const phys = (d.off + biasOf(profile, i)) >>> 0;
+    if (phys < profile.headerSize || phys + d.size > unwrapped.length) {
+      problems.push('descriptor ' + i + ' (' + t.role + '): physical range 0x' + phys.toString(16) + '..0x' + (phys + d.size).toString(16) + ' is outside ' + unwrapped.length + ' B');
+    }
+  }
+  const declared = Object.keys(profile.tables).length;
+  if (mapped.size !== declared) problems.push('internal: profile maps ' + mapped.size + ' tables, expected ' + declared);
+  return { ok: problems.length === 0, problems, header, sbox, desc, profile };
 }
 
 /**
  * Decide whether an unwrapped buffer is a GMW2 layer, and prove it from the
  * descriptor table: fixed-stride rows must have count*stride == size, every
- * pinned table must land inside the file, and the three known-empty rows must
- * be empty.
- * @returns {{ok:boolean, problems:string[], header:Buffer|null, sbox:Buffer|null, desc:object[]}}
+ * pinned table must land inside the file, and the known-empty rows must be
+ * empty. Each known profile is tried with its own S-box VA, header seed and
+ * descriptor field order; exactly one profile must prove out.
+ * @returns {{ok:boolean, problems:string[], header:Buffer|null, sbox:Buffer|null, desc:object[], profile:object|null}}
  */
 function detectGmw2(unwrapped, lib) {
-  const problems = [];
-  if (!Buffer.isBuffer(unwrapped) || unwrapped.length <= GMW2_PROFILE.headerSize) {
-    return { ok: false, problems: ['buffer is too short for a GMW2 header'], header: null, sbox: null, desc: [] };
+  const matches = [];
+  const failures = [];
+  for (const profile of GMW2_PROFILES) {
+    const r = evaluateGmw2Profile(unwrapped, lib, profile);
+    if (r.ok) matches.push(r);
+    else failures.push(profile.id + ': ' + r.problems.slice(0, 3).join('; '));
   }
-  let sbox;
-  try { sbox = readGmw2Sbox(lib); }
-  catch (e) { return { ok: false, problems: [e.message], header: null, sbox: null, desc: [] }; }
-  const header = gmw2Decrypt(unwrapped.subarray(0, GMW2_PROFILE.headerSize), GMW2_PROFILE.headerSeed, sbox);
-  const desc = readDescriptors(header);
-  for (const i of GMW2_PROFILE.emptyDescriptors) {
-    if (desc[i].count !== 0 || desc[i].size !== 0) {
-      problems.push('descriptor ' + i + ' should be empty but is ' + desc[i].count + '/' + desc[i].size + ' B');
-    }
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      problems: ['buffer matches more than one GMW2 profile: ' + matches.map(m => m.profile.id).join(', ')],
+      header: null, sbox: null, desc: [], profile: null,
+    };
   }
-  const mapped = new Set([...Object.keys(GMW2_PROFILE.raw), ...Object.keys(GMW2_PROFILE.encrypted)].map(Number));
-  for (const i of mapped) {
-    const d = desc[i];
-    const t = GMW2_PROFILE.tables[i];
-    if (t && t.gmwStride > 1 && d.size !== d.count * t.gmwStride) {
-      problems.push('descriptor ' + i + ' (' + t.role + '): ' + d.count + ' rows x ' + t.gmwStride + ' B != ' + d.size + ' B');
-    }
-    const phys = (d.off + biasOf(i)) >>> 0;
-    if (phys < GMW2_PROFILE.headerSize || phys + d.size > unwrapped.length) {
-      problems.push('descriptor ' + i + ' (' + (t ? t.role : 'mapped') + '): physical range 0x' + phys.toString(16) + '..0x' + (phys + d.size).toString(16) + ' is outside ' + unwrapped.length + ' B');
-    }
-  }
-  if (mapped.size !== 24) problems.push('internal: profile maps ' + mapped.size + ' tables, expected 24');
-  return { ok: problems.length === 0, problems, header, sbox, desc };
+  return { ok: false, problems: failures, header: null, sbox: null, desc: [], profile: null };
 }
 
 /* ---------------- GMW2 attribute blob translation (exported for tests) ---------------- */
 
-function translateAttributeBlobs(ranges, blobs, typeDefs, methods) {
+function buildEnumWidthNote(enumWidths, typeDefs, heap) {
+  const byval = new Map();
+  for (const t of typeDefs) byval.set(t.byvalTypeIndex, t);
+  const cstr = (off) => {
+    if (!Buffer.isBuffer(heap) || off < 0 || off >= heap.length) return '';
+    let e = off;
+    while (e < heap.length && heap[e]) e++;
+    return heap.toString('utf8', off, e);
+  };
+  const label = (typeIndex) => {
+    const t = byval.get(typeIndex);
+    if (!t) return String(typeIndex);
+    const name = cstr(t.nameIndex);
+    return name ? typeIndex + ' (' + name + ')' : String(typeIndex);
+  };
+  const groups = { '8': [], '2': [], '1': [] };
+  for (const e of enumWidths || []) {
+    if (groups[e.width]) groups[e.width].push(e.typeIndex);
+  }
+  const parts = [];
+  for (const w of ['8', '2', '1']) {
+    const list = groups[w];
+    if (!list.length) continue;
+    const bytes = w + ' byte' + (w === '1' ? '' : 's');
+    if (list.length <= 4) {
+      parts.push(list.map(label).join(', ') + (list.length === 1 ? ' is ' : ' are ') + bytes);
+    } else {
+      parts.push(list.slice(0, 4).map(label).join(', ') + ' and ' + (list.length - 4) + ' more are ' + bytes);
+    }
+  }
+  const intro = 'Enum-typed values are stored as their underlying primitive. Widths are inferred per enum type from the blob stream (preferring compressed int, i.e. I4/U4) and held consistent across every row;';
+  let tail;
+  if (!parts.length) {
+    tail = ' for this build every inferred enum value fits the compressed int width.';
+  } else if (parts.length === 1 && groups['8'].length === 1) {
+    tail = ' for this build only ' + parts[0] + '.';
+  } else {
+    tail = ' for this build ' + parts.join('; ') + '.';
+  }
+  return intro + tail + ' Values are copied verbatim.';
+}
+
+function translateAttributeBlobs(ranges, blobs, typeDefs, methods, heap) {
   const MODES = ['c', '8', '2', '1'];
   const rows = ranges.length / 8;
   const tdCount = typeDefs.length;
@@ -886,7 +1170,7 @@ function translateAttributeBlobs(ranges, blobs, typeDefs, methods) {
       namedArgTypeRewrites: namedRewrites,
       dataBytes: total,
       enumWidths: widthList,
-      enumWidthNote: 'Enum-typed values are stored as their underlying primitive. Widths are inferred per enum type from the blob stream (preferring compressed int, i.e. I4/U4) and held consistent across every row; for this build only 30670 (EventKeywords) is 8 bytes. Values are copied verbatim.',
+      enumWidthNote: buildEnumWidthNote(widthList, typeDefs, heap),
     },
   };
 }
@@ -913,38 +1197,47 @@ function convertGmw2(unwrapped, lib) {
   const meta = unwrapped;
   const desc = det.desc;
   const sbox = det.sbox;
+  const profile = det.profile;
 
   const tTables = Date.now();
   const T = {};
   const readPhysical = (i) => {
     const d = desc[i];
-    const phys = (d.off + biasOf(i)) >>> 0;
-    if (phys < GMW2_PROFILE.headerSize || phys + d.size > meta.length) {
+    const phys = (d.off + biasOf(profile, i)) >>> 0;
+    if (phys < profile.headerSize || phys + d.size > meta.length) {
       throw new Error('GMW2 descriptor ' + i + ' physical range is outside the file');
     }
     return meta.subarray(phys, phys + d.size);
   };
-  for (const i of Object.keys(GMW2_PROFILE.raw).map(Number)) T['d' + i] = readPhysical(i);
-  for (const i of Object.keys(GMW2_PROFILE.encrypted).map(Number)) {
-    T['d' + i] = gmw2Decrypt(readPhysical(i), GMW2_PROFILE.encrypted[i].seed, sbox);
+  for (const i of Object.keys(profile.raw).map(Number)) T['d' + i] = readPhysical(i);
+  for (const i of Object.keys(profile.encrypted).map(Number)) {
+    T['d' + i] = gmw2Decrypt(readPhysical(i), profile.encrypted[i].seed, sbox);
   }
-  const heap = T.d38;
+  const strideCheck = (key, i) => {
+    const t = profile.tables[i];
+    const d = desc[i];
+    if (t && t.gmwStride > 1 && T[key].length !== d.count * t.gmwStride) {
+      throw new Error('GMW2 descriptor ' + i + ' (' + t.role + ') is ' + T[key].length + ' B, expected ' + d.count + ' x ' + t.gmwStride);
+    }
+  };
+  for (const i of Object.keys(profile.tables).map(Number)) {
+    if (T['d' + i]) strideCheck('d' + i, i);
+  }
+  const R = {};
+  const C = {};
+  for (const i of Object.keys(profile.tables).map(Number)) {
+    const t = profile.tables[i];
+    if (!T['d' + i]) throw new Error('GMW2 descriptor ' + i + ' (' + t.role + ') has no raw/encrypted profile entry');
+    R[t.role] = T['d' + i];
+    C[t.role] = desc[i].count;
+  }
+  const heap = R.string;
   const heapStr = (off) => {
     if (off < 0 || off >= heap.length) return null;
     let e = off;
     while (e < heap.length && heap[e]) e++;
     return heap.toString('utf8', off, e);
   };
-  const strideCheck = (key, i) => {
-    const t = GMW2_PROFILE.tables[i];
-    const d = desc[i];
-    if (t && t.gmwStride > 1 && T[key].length !== d.count * t.gmwStride) {
-      throw new Error('GMW2 descriptor ' + i + ' (' + t.role + ') is ' + T[key].length + ' B, expected ' + d.count + ' x ' + t.gmwStride);
-    }
-  };
-  for (const i of Object.keys(GMW2_PROFILE.tables).map(Number)) {
-    if (T['d' + i]) strideCheck('d' + i, i);
-  }
   timings.decryptTables = Date.now() - tTables;
 
   const tDecode = Date.now();
@@ -959,8 +1252,8 @@ function convertGmw2(unwrapped, lib) {
 
   const typeDefs = [];
   {
-    const b = T.d54;
-    const n = desc[54].count;
+    const b = R.typeDefinitions;
+    const n = C.typeDefinitions;
     for (let i = 0; i < n; i++) {
       const r = b.subarray(i * 66, i * 66 + 66);
       const nameIndex = r.readUInt32LE(0);
@@ -994,8 +1287,8 @@ function convertGmw2(unwrapped, lib) {
   }
   const methods = [];
   {
-    const b = T.d19;
-    const n = desc[19].count;
+    const b = R.methods;
+    const n = C.methods;
     for (let i = 0; i < n; i++) {
       const r = b.subarray(i * 30, i * 30 + 30);
       methods.push({
@@ -1012,8 +1305,8 @@ function convertGmw2(unwrapped, lib) {
   }
   const props = [];
   {
-    const b = T.d61;
-    const n = desc[61].count;
+    const b = R.properties;
+    const n = C.properties;
     for (let i = 0; i < n; i++) {
       const r = b.subarray(i * 20, i * 20 + 20);
       props.push({ nameIndex: r.readUInt32LE(0), get: ri(r, 4, W[11]), set: ri(r, 8, W[11]), attrs: r.readUInt32LE(12), token: r.readUInt32LE(16) });
@@ -1021,8 +1314,8 @@ function convertGmw2(unwrapped, lib) {
   }
   const events = [];
   {
-    const b = T.d56;
-    const n = desc[56].count;
+    const b = R.events;
+    const n = C.events;
     for (let i = 0; i < n; i++) {
       const r = b.subarray(i * 22, i * 22 + 22);
       events.push({
@@ -1033,8 +1326,8 @@ function convertGmw2(unwrapped, lib) {
   }
   const fields = [];
   {
-    const b = T.d60;
-    const n = desc[60].count;
+    const b = R.fields;
+    const n = C.fields;
     for (let i = 0; i < n; i++) {
       const r = b.subarray(i * 10, i * 10 + 10);
       fields.push({ nameIndex: r.readUInt32LE(0), typeIndex: ri(r, 4, W[0]), token: r.readUInt32LE(6) });
@@ -1042,8 +1335,8 @@ function convertGmw2(unwrapped, lib) {
   }
   const params = [];
   {
-    const b = T.d12;
-    const n = desc[12].count;
+    const b = R.parameters;
+    const n = C.parameters;
     for (let i = 0; i < n; i++) {
       const r = b.subarray(i * 10, i * 10 + 10);
       params.push({ nameIndex: r.readUInt32LE(0), token: r.readUInt32LE(4), typeIndex: ri(r, 8, W[0]) });
@@ -1051,8 +1344,8 @@ function convertGmw2(unwrapped, lib) {
   }
   const gcs = [];
   {
-    const b = T.d36;
-    const n = desc[36].count;
+    const b = R.genericContainers;
+    const n = C.genericContainers;
     for (let i = 0; i < n; i++) {
       const r = b.subarray(i * 9, i * 9 + 9);
       gcs.push({ ownerIndex: r.readUInt32LE(0), argc: r.readUInt16LE(4), isMethod: r[6], genericParameterStart: ri(r, 7, W[1]) });
@@ -1060,8 +1353,8 @@ function convertGmw2(unwrapped, lib) {
   }
   const gps = [];
   {
-    const b = T.d32;
-    const n = desc[32].count;
+    const b = R.genericParameters;
+    const n = C.genericParameters;
     for (let i = 0; i < n; i++) {
       const r = b.subarray(i * 14, i * 14 + 14);
       gps.push({
@@ -1079,18 +1372,18 @@ function convertGmw2(unwrapped, lib) {
     }
     return a;
   };
-  const fieldDefaults = decode10(T.d62, desc[62].count);
-  const paramDefaults = decode10(T.d29, desc[29].count);
-  const marshaled = decode10(T.d65, desc[65].count);
+  const fieldDefaults = decode10(R.fieldDefaultValues, C.fieldDefaultValues);
+  const paramDefaults = decode10(R.parameterDefaultValues, C.parameterDefaultValues);
+  const marshaled = decode10(R.fieldMarshaledSizes, C.fieldMarshaledSizes);
   timings.decodeRows = Date.now() - tDecode;
 
   const tBuild = Date.now();
   const out = {};
   // string literals: offset array -> stock {length, dataIndex} rows
   {
-    const rows = T.d42;
-    const lit = T.d8;
-    const count = desc[42].count;
+    const rows = R.stringLiteral;
+    const lit = R.stringLiteralData;
+    const count = C.stringLiteral;
     const buf = Buffer.allocUnsafe(count * 8);
     let prev = -1;
     for (let i = 0; i < count; i++) {
@@ -1161,7 +1454,7 @@ function convertGmw2(unwrapped, lib) {
   };
   out.parameterDefaultValues = defaults12(paramDefaults);
   out.fieldDefaultValues = defaults12(fieldDefaults);
-  out.fieldAndParameterDefaultValueData = T.d20;
+  out.fieldAndParameterDefaultValueData = R.fieldAndParameterDefaultValueData;
   out.fieldMarshaledSizes = defaults12(marshaled);
   {
     const buf = Buffer.allocUnsafe(params.length * 12);
@@ -1202,9 +1495,9 @@ function convertGmw2(unwrapped, lib) {
     out.genericParameters = buf;
   }
   {
-    const n = desc[16].count;
+    const n = C.genericParameterConstraints;
     const buf = Buffer.allocUnsafe(n * 4);
-    for (let i = 0; i < n; i++) buf.writeInt32LE(T.d16.readUInt16LE(i * 2), i * 4);
+    for (let i = 0; i < n; i++) buf.writeInt32LE(R.genericParameterConstraints.readUInt16LE(i * 2), i * 4);
     out.genericParameterConstraints = buf;
   }
   {
@@ -1218,22 +1511,32 @@ function convertGmw2(unwrapped, lib) {
     });
     out.genericContainers = buf;
   }
-  out.nestedTypes = Buffer.from(T.d47);
+  out.nestedTypes = Buffer.from(R.nestedTypes);
   {
-    const n = desc[40].count;
+    const n = C.interfaces;
     const buf = Buffer.allocUnsafe(n * 4);
-    for (let i = 0; i < n; i++) buf.writeInt32LE(T.d40.readUInt16LE(i * 2), i * 4);
+    for (let i = 0; i < n; i++) buf.writeInt32LE(R.interfaces.readUInt16LE(i * 2), i * 4);
     out.interfaces = buf;
   }
-  out.vtableMethods = Buffer.from(T.d28);
+  out.vtableMethods = Buffer.from(R.vtableMethods);
   {
-    const n = desc[39].count;
+    const n = C.interfaceOffsets;
     const buf = Buffer.allocUnsafe(n * 8);
     for (let i = 0; i < n; i++) {
-      buf.writeInt32LE(T.d39.readUInt16LE(i * 6), i * 8);
-      buf.writeInt32LE(T.d39.readUInt32LE(i * 6 + 2), i * 8 + 4);
+      buf.writeInt32LE(R.interfaceOffsets.readUInt16LE(i * 6), i * 8);
+      buf.writeInt32LE(R.interfaceOffsets.readUInt32LE(i * 6 + 2), i * 8 + 4);
     }
     out.interfaceOffsets = buf;
+  }
+  if (R.fieldRefs) {
+    const n = C.fieldRefs;
+    const buf = Buffer.allocUnsafe(n * 8);
+    for (let i = 0; i < n; i++) {
+      const o = i * 6;
+      buf.writeUInt32LE(R.fieldRefs.readUInt16LE(o), i * 8);
+      buf.writeUInt32LE(R.fieldRefs.readUInt32LE(o + 2), i * 8 + 4);
+    }
+    out.fieldRefs = buf;
   }
   let enumBase = -1;
   for (const t of typeDefs) {
@@ -1297,57 +1600,60 @@ function convertGmw2(unwrapped, lib) {
     var containersRecovered = rec;
   }
   {
-    const n = desc[7].count;
+    const n = C.images;
     const buf = Buffer.allocUnsafe(n * 40);
     for (let i = 0; i < n; i++) {
       const o = i * 36;
       const w = i * 40;
-      buf.writeUInt32LE(T.d7.readUInt32LE(o), w);
-      buf.writeInt32LE(s32(T.d7.readUInt32LE(o + 4)), w + 4);
-      buf.writeInt32LE(T.d7.readUInt16LE(o + 8), w + 8);
-      buf.writeInt32LE(T.d7.readUInt16LE(o + 10), w + 12);
+      buf.writeUInt32LE(R.images.readUInt32LE(o), w);
+      buf.writeInt32LE(s32(R.images.readUInt32LE(o + 4)), w + 4);
+      buf.writeInt32LE(R.images.readUInt16LE(o + 8), w + 8);
+      buf.writeInt32LE(R.images.readUInt16LE(o + 10), w + 12);
       /* exportedTypeStart/Count index exportedTypeDefinitions, which GMW2 does
          not carry (absent from stock output). Leaving the counts pointing at an
          empty table crashes tools that enumerate exported types (Cpp2IL does),
          so zero both fields and account for every zeroed row. */
-      const exStart = T.d7.readUInt16LE(o + 12);
-      const exCount = T.d7.readUInt16LE(o + 14);
+      const exStart = R.images.readUInt16LE(o + 12);
+      const exCount = R.images.readUInt16LE(o + 14);
       if ((exStart !== 0 && exStart !== 0xffff) || (exCount !== 0 && exCount !== 0xffff)) zeroedExportedRanges++;
       buf.writeInt32LE(0, w + 16);
       buf.writeInt32LE(0, w + 20);
-      buf.writeUInt32LE(T.d7.readUInt32LE(o + 16), w + 24);
-      buf.writeUInt32LE(T.d7.readUInt32LE(o + 24), w + 28);
-      buf.writeInt32LE(T.d7.readUInt32LE(o + 28), w + 32);
-      buf.writeInt32LE(T.d7.readUInt32LE(o + 32), w + 36);
+      buf.writeUInt32LE(R.images.readUInt32LE(o + 16), w + 24);
+      buf.writeUInt32LE(R.images.readUInt32LE(o + 24), w + 28);
+      buf.writeInt32LE(R.images.readUInt32LE(o + 28), w + 32);
+      buf.writeInt32LE(R.images.readUInt32LE(o + 32), w + 36);
     }
     out.images = buf;
   }
   {
-    const n = desc[46].count;
+    const n = C.assemblies;
     const buf = Buffer.allocUnsafe(n * 64);
     for (let i = 0; i < n; i++) {
       const o = i * 68;
       const w = i * 64;
-      const rstart = T.d46.readUInt32LE(o + 12) >>> 0;
-      buf.writeInt32LE(s32(T.d46.readUInt32LE(o)), w);
-      buf.writeUInt32LE(T.d46.readUInt32LE(o + 4), w + 4);
+      const rstart = R.assemblies.readUInt32LE(o + 12) >>> 0;
+      buf.writeInt32LE(s32(R.assemblies.readUInt32LE(o)), w);
+      buf.writeUInt32LE(R.assemblies.readUInt32LE(o + 4), w + 4);
       buf.writeInt32LE(rstart === 0xffffffff ? 0 : s32(rstart), w + 8);
-      buf.writeInt32LE(s32(T.d46.readUInt32LE(o + 16)), w + 12);
-      buf.writeUInt32LE(T.d46.readUInt32LE(o + 20), w + 16);
-      buf.writeUInt32LE(T.d46.readUInt32LE(o + 24), w + 20);
-      buf.writeUInt32LE(T.d46.readUInt32LE(o + 28), w + 24);
-      buf.writeUInt32LE(T.d46.readUInt32LE(o + 32), w + 28);
-      buf.writeInt32LE(s32(T.d46.readUInt32LE(o + 36)), w + 32);
-      buf.writeUInt32LE(T.d46.readUInt32LE(o + 40), w + 36);
-      buf.writeInt32LE(T.d46.readUInt32LE(o + 44), w + 40);
-      buf.writeInt32LE(T.d46.readUInt32LE(o + 48), w + 44);
-      buf.writeInt32LE(T.d46.readUInt32LE(o + 52), w + 48);
-      buf.writeInt32LE(T.d46.readUInt32LE(o + 56), w + 52);
-      T.d46.copy(buf, w + 56, o + 60, o + 68);
+      buf.writeInt32LE(s32(R.assemblies.readUInt32LE(o + 16)), w + 12);
+      buf.writeUInt32LE(R.assemblies.readUInt32LE(o + 20), w + 16);
+      buf.writeUInt32LE(R.assemblies.readUInt32LE(o + 24), w + 20);
+      buf.writeUInt32LE(R.assemblies.readUInt32LE(o + 28), w + 24);
+      buf.writeUInt32LE(R.assemblies.readUInt32LE(o + 32), w + 28);
+      buf.writeInt32LE(s32(R.assemblies.readUInt32LE(o + 36)), w + 32);
+      buf.writeUInt32LE(R.assemblies.readUInt32LE(o + 40), w + 36);
+      buf.writeInt32LE(R.assemblies.readUInt32LE(o + 44), w + 40);
+      buf.writeInt32LE(R.assemblies.readUInt32LE(o + 48), w + 44);
+      buf.writeInt32LE(R.assemblies.readUInt32LE(o + 52), w + 48);
+      buf.writeInt32LE(R.assemblies.readUInt32LE(o + 56), w + 52);
+      R.assemblies.copy(buf, w + 56, o + 60, o + 68);
     }
     out.assemblies = buf;
   }
-  const attr = translateAttributeBlobs(T.d6, T.d5, typeDefs, methods);
+  if (C.attributeData > R.attributeData.length) {
+    throw new Error('GMW2 attributeData count ' + C.attributeData + ' exceeds its ' + R.attributeData.length + '-byte table');
+  }
+  const attr = translateAttributeBlobs(R.attributeDataRange, R.attributeData.subarray(0, C.attributeData), typeDefs, methods, heap);
   out.attributeData = attr.data;
   out.attributeDataRange = attr.ranges;
   timings.build = Date.now() - tBuild;
@@ -1367,10 +1673,10 @@ function convertGmw2(unwrapped, lib) {
   counts.fieldDefaultValues = fieldDefaults.length;
   counts.parameterDefaultValues = paramDefaults.length;
   counts.fieldMarshaledSizes = marshaled.length;
-  counts.stringLiteral = desc[42].count;
-  counts.attributeDataRange = desc[6].count;
+  counts.stringLiteral = C.stringLiteral;
+  counts.attributeDataRange = C.attributeDataRange;
   counts.string = heap.length;
-  counts.stringLiteralData = T.d8.length;
+  counts.stringLiteralData = R.stringLiteralData.length;
   counts.attributeData = attr.data.length;
 
   let validation = null;
@@ -1391,9 +1697,9 @@ function convertGmw2(unwrapped, lib) {
   for (let i = 0; i < desc.length; i++) {
     const d = desc[i];
     if (!d.count && !d.size) continue;
-    const t = GMW2_PROFILE.tables[i];
-    const enc = GMW2_PROFILE.encrypted[i] || null;
-    const bias = biasOf(i);
+    const t = profile.tables[i];
+    const enc = profile.encrypted[i] || null;
+    const bias = biasOf(profile, i);
     layer2Rows.push({
       index: i,
       role: t ? t.role : null,
@@ -1409,7 +1715,7 @@ function convertGmw2(unwrapped, lib) {
       note: t && t.note ? t.note : null,
     });
   }
-  const mappedRoles = new Set(Object.values(GMW2_PROFILE.tables).map(t => t.role));
+  const mappedRoles = new Set(Object.values(profile.tables).map(t => t.role));
   const absent = STOCK_ORDER.filter(name => !out[name] || !out[name].length);
   const notEmitted = [...mappedRoles].filter(role => !out[role] || !out[role].length);
   const dropped = layer2Rows.filter(r => !r.emitted).map(r => ({
@@ -1423,11 +1729,12 @@ function convertGmw2(unwrapped, lib) {
   return {
     data: blob,
     report: {
-      profile: { id: GMW2_PROFILE.id, label: GMW2_PROFILE.label },
-      headerSeed: '0x' + GMW2_PROFILE.headerSeed.toString(16),
-      headerBytes: GMW2_PROFILE.headerSize,
-      descriptorRows: GMW2_PROFILE.descriptors,
-      sbox: { va: '0x' + GMW2_PROFILE.sboxVa.toString(16), source: 'libil2cpp.so', fileOffset: elfFor(lib).vaddrToOff(GMW2_PROFILE.sboxVa) },
+      profile: { id: profile.id, label: profile.label },
+      headerSeed: '0x' + profile.headerSeed.toString(16),
+      headerBytes: profile.headerSize,
+      descriptorRows: profile.descriptors,
+      descriptorFields: profile.descriptorLayout || 'count-off-size',
+      sbox: { va: '0x' + profile.sboxVa.toString(16), source: 'libil2cpp.so', fileOffset: elfFor(lib).vaddrToOff(profile.sboxVa) },
       tables: layer2Rows,
       counts,
       placed,
@@ -1502,7 +1809,7 @@ function recoverGmwMetadata(opts) {
   const t1 = Date.now();
   const conv = convertGmw2(inner, lib);
   const tLayer2 = Date.now() - t1;
-  layers.push({ id: 'gmw2', label: GMW2_PROFILE.label, outputBytes: conv.data.length });
+  layers.push({ id: 'gmw2', label: conv.report.profile.label, outputBytes: conv.data.length });
   return {
     data: conv.data,
     report: {
@@ -1532,4 +1839,5 @@ module.exports = {
   translateAttributeBlobs,
   GMW1_PROFILE,
   GMW2_PROFILE,
+  GMW2_PROFILES,
 };

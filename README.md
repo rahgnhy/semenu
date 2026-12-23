@@ -3,7 +3,7 @@
 A compact liquid-glass utility console for Windows. Animated glass background,
 five workspaces, real measurements.
 
-![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.10-a78bfa)
+![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.11-a78bfa)
 
 ---
 
@@ -36,8 +36,8 @@ npm run dist       # build the installer and portable executable
 
 Pre-built binaries live in `dist/`:
 
-- `semenu-v1.0.10-Setup.exe` - NSIS installer
-- `semenu-v1.0.10.exe` - single-file portable build
+- `semenu-v1.0.11-Setup.exe` - NSIS installer
+- `semenu-v1.0.11.exe` - single-file portable build
 
 ## Background animations
 
@@ -83,19 +83,32 @@ For Unity games built with IL2CPP. Point it at an APK, or at an extracted
 - **GMW1 / GMW2 (Gilla)** - metadata wrapped by libgmw.so is unwrapped in two
   layers. The GMW1 header points at ChaCha20-Poly1305 chunks; the key is derived
   by running libgmw.so's bytecode VM (K_vm), bound by HKDF to the SHA-256 of the
-  APK's v2/v3 signing certificate and the header salt. Every chunk tag and the
-  final tag must authenticate before anything is written. The inner GMW2 layer
-  is a 66-descriptor table store encrypted with a xorshift64 stream and an
-  S-box read from the matching libil2cpp.so; its tables are mapped to stock v31
-  sections, enum parent/element types and attribute blobs are translated, and
-  rows that match no stock section are listed as dropped rather than guessed.
-  `report.md` records the VM steps, K_vm, cert hash, table count and every
-  rewrite. Electron ships no native ChaCha20-Poly1305 cipher, so the AEAD has a
-  pure-JS RFC 8439 implementation that Node's native cipher cross-checks.
+  APK's v2/v3 signing certificate and the header salt. The VM layout is read
+  from libgmw.so `.rodata` on every run (ChaCha sigma, key-table slot, jump
+  table, program and the substitution tables plus op map in build order); a
+  candidate key table is accepted only after it runs the whole program to its
+  halt opcode with zero invalid encodings. Every chunk tag and the final tag
+  must authenticate before anything is written. The inner GMW2 layer is a
+  descriptor table store encrypted with a xorshift64 stream and an S-box read
+  from the matching libil2cpp.so. Two header layouts are proven against the
+  file before use: 66 descriptors `{count, off, size}` in the older build and
+  116 descriptors `{size, off, count}` in the newer Unity 6000.5 build. A build
+  only proceeds when its descriptor field order, strides, physical ranges and
+  empty rows all agree. Tables are mapped to stock v31 sections (the newer
+  build also carries a populated `fieldRefs` table), enum parent/element types
+  and attribute blobs are translated (the attribute blob slice uses the
+  descriptor count, not its padded byte size), and rows that match no stock
+  section are listed as dropped rather than guessed. `report.md` records the
+  VM steps, K_vm, discovered VM layout, cert hash, GMW2 profile, header seed,
+  S-box VA, table count and every rewrite. Electron ships no native
+  ChaCha20-Poly1305 cipher, so the AEAD has a pure-JS RFC 8439 implementation
+  that Node's native cipher cross-checks.
 - **Repair** - container defects are corrected and logged: `genericContainerIndex`
   restored to its stock slot, `elementTypeIndex` derived per enum from its own
-  `value__`, `fieldRefs` retargeted or detached, `stringLiteral` widened from the
-  container's 4-byte offset array to stock `{length, dataIndex}` pairs. Repair
+  `value__`, `fieldRefs` retargeted from type-definition indices or resolved
+  through byval type indices when already stock-shaped (detached only when
+  rows still address no field), `stringLiteral` widened from the container's
+  4-byte offset array to stock `{length, dataIndex}` pairs. Repair
   runs even when the file validates, because a cross-table defect can leave every
   row in range and still stop the dumper.
 - **Dump** — the bundled Il2CppDumper writes `dump.cs`, `il2cpp.h`, `script.json`,
@@ -128,8 +141,9 @@ are never modified and decoded code is never executed.
   the bundled Cpp2IL runs IL recovery from the same decrypted metadata in
   parallel with the dumper (Unity version read from `libil2cpp.so`) and ILSpy
   decompiles the recovered DLLs into cleaned C#. It writes `il2cpp/dump.cs`,
-  `il2cpp/source/<Assembly>/*.cs` (3,950 files on `Gilla.apk`, 2.42 M lines,
-  `Assembly-CSharp` first), `il2cpp/source-index.txt`, `il2cpp/ilspy.log`,
+  `il2cpp/source/<Assembly>/*.cs` (3,955 files on `gilla-latest.apk`, 2.44 M
+  lines, `Assembly-CSharp` first), `il2cpp/source-index.txt`,
+  `il2cpp/ilspy.log`,
   `il2cpp/classes-index.txt`, `il2cpp/report.md`, `il2cpp/stringliteral.json`,
   `il2cpp/types.csv` and, when decryption was needed,
   `il2cpp/global-metadata.decrypted.dat`. Cleanup rewrites the C# in place:
@@ -148,9 +162,11 @@ are never modified and decoded code is never executed.
   `il2cpp/ilspy.log`), 79 framework DLLs stay `dump.cs`-only, too-big methods
   skipped by Cpp2IL are listed, `libil2cpp.so` is disassembled separately as
   AArch64, and encrypted content bundles that have no recovered format/key
-  remain listed as unhandled — on `Gilla.apk` that is
+  remain listed as unhandled — on `gilla-latest.apk` that is
   `assets/gilla/main.bundle` (639 MB, over the 256 MB entry cap) and
-  `assets/gilla/content.bundle` (209 MB, binary).
+  `assets/gilla/content.bundle` (209 MB, binary). On the new build 4,540 of
+  18,801 types and 31,409 of 133,997 methods map to decompiled C# bodies; the
+  rest keep the `dump.cs` fallback.
 - JavaScript is pretty-printed, and deobfuscated when `_0x…` identifiers are
   present (IIFE unwrap, constant folding in a bounded side-effect-free
   interpreter, switch-state deflatten, dead-code and decoder removal, readable

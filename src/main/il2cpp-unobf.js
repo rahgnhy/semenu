@@ -78,7 +78,7 @@ function summariseDecrypt(report) {
       format: w.format, version: w.version, chunkSize: w.chunkSize, chunks: w.chunks,
       plainBytes: w.plainBytes, salt: w.salt, cipher: w.cipher, kdf: w.kdf,
       certScheme: w.certScheme, certBytes: w.certBytes, certSha256: w.certSha256,
-      kvm: w.kvm, kvmSteps: w.kvmSteps, ms: w.ms,
+      kvm: w.kvm, kvmSteps: w.kvmSteps, kvmLayout: w.kvmLayout || null, ms: w.ms,
     };
   }
   if (report.layer2) {
@@ -90,6 +90,7 @@ function summariseDecrypt(report) {
       headerSeed: l.headerSeed,
       headerBytes: l.headerBytes,
       descriptorRows: l.descriptorRows,
+      descriptorFields: l.descriptorFields || null,
       sbox: l.sbox,
       tableCount: tables.length,
       tablesEmitted: tables.filter(t => t.emitted).length,
