@@ -92,9 +92,67 @@ function main() {
   check('39 unmapped rows reported as dropped', l2.dropped.length === 39, l2.dropped.length);
   check('7 absent tables listed', l2.absent.length === 7 && l2.absent.includes('fieldRefs'), l2.absent.join(','));
   check('rebuilt metadata validates (1 warning)', l2.validation.ok === true && l2.validation.issues.length === 1 && l2.validation.issues[0].code === 'typedef-empty-range');
+  check('6 bogus image exported-type ranges zeroed and reported', l2.rewrites.imageExportedTypeRangesZeroed === 6, l2.rewrites.imageExportedTypeRangesZeroed);
+
+  console.log('\n=== emitted metadata: Cpp2IL compatibility fixes ===');
+  {
+    const hdr = require('../src/main/il2cpp-metadata').readHeader(res.data);
+    const sec = name => hdr.sections.find(s => s.name === name);
+    const gpS = sec('genericParameters'), gcS = sec('genericContainers'), imgS = sec('images');
+    const gpCount = gpS.size / 16, gcCount = gcS.size / 16, imgCount = imgS.size / 40;
+    let invalidOwner = 0, maxOwner = -1;
+    for (let i = 0; i < gpCount; i++) {
+      const v = res.data.readInt32LE(gpS.offset + i * 16);
+      if (v < 0 || v >= gcCount) invalidOwner++;
+      else if (v > maxOwner) maxOwner = v;
+    }
+    check('all 5,432 generic parameters own a valid container index', gpCount === 5432 && invalidOwner === 0 && maxOwner < gcCount, `${gpCount} rows, invalid=${invalidOwner}, max=${maxOwner}/${gcCount}`);
+    const claimed = new Uint8Array(gpCount);
+    let rangeMismatch = 0, rangeOob = 0;
+    for (let ci = 0; ci < gcCount; ci++) {
+      const o = gcS.offset + ci * 16;
+      const argc = res.data.readInt32LE(o + 4);
+      const start = res.data.readInt32LE(o + 12);
+      for (let k = 0; k < argc; k++) {
+        const pi = start + k;
+        if (pi < 0 || pi >= gpCount) { rangeOob++; continue; }
+        claimed[pi] = 1;
+        if (res.data.readInt32LE(gpS.offset + pi * 16) !== ci) rangeMismatch++;
+      }
+    }
+    let unclaimed = 0;
+    for (let i = 0; i < gpCount; i++) if (!claimed[i]) unclaimed++;
+    check('every container range covers exactly its own parameters', rangeMismatch === 0 && rangeOob === 0 && unclaimed === 0, `mismatch=${rangeMismatch} oob=${rangeOob} unclaimed=${unclaimed}`);
+    let withExported = 0;
+    for (let i = 0; i < imgCount; i++) {
+      const o = imgS.offset + i * 40;
+      if (res.data.readInt32LE(o + 16) !== 0 || res.data.readInt32LE(o + 20) !== 0) withExported++;
+    }
+    check('0 of 102 images advertise a missing exported-types table', imgCount === 102 && withExported === 0, `${withExported}/${imgCount}`);
+  }
   if (fs.existsSync(REF)) {
     const ref = fs.readFileSync(REF);
-    check('output equals reference stock v31 byte-for-byte', res.data.equals(ref), sha256(res.data).slice(0, 16));
+    const hdr = require('../src/main/il2cpp-metadata').readHeader(res.data);
+    const fixedSections = new Set(['genericParameters', 'images']);
+    const otherDiffs = hdr.sections.filter(s => !fixedSections.has(s.name) && !res.data.subarray(s.offset, s.offset + s.size).equals(ref.subarray(s.offset, s.offset + s.size))).map(s => s.name);
+    const gpS = hdr.sections.find(s => s.name === 'genericParameters');
+    const imgS = hdr.sections.find(s => s.name === 'images');
+    let gpRowsDiff = 0, gpMetaDiff = 0;
+    for (let i = 0; i < gpS.size / 16; i++) {
+      const o = gpS.offset + i * 16;
+      if (res.data.readUInt32LE(o) !== ref.readUInt32LE(o)) gpRowsDiff++;
+      if (!res.data.subarray(o + 4, o + 16).equals(ref.subarray(o + 4, o + 16))) gpMetaDiff++;
+    }
+    const imgChangedRows = [];
+    for (let i = 0; i < imgS.size / 40; i++) {
+      const o = imgS.offset + i * 40;
+      if (!res.data.subarray(o, o + 40).equals(ref.subarray(o, o + 40))) imgChangedRows.push(i);
+    }
+    /* Legacy v1.0.9 snapshot: identical everywhere except the two documented
+       emission fixes (all 5,432 ownerIndex values; 6 exported-type ranges). */
+    check('only the two fixed sections differ from the v1.0.9 snapshot', otherDiffs.length === 0, otherDiffs.join(','));
+    check('genericParameters differ only in ownerIndex (all 5,432 rows)', gpRowsDiff === 5432 && gpMetaDiff === 0, `${gpRowsDiff}/${gpMetaDiff}`);
+    check('images differ only in the 6 exported-type range rows', imgChangedRows.length === 6 && imgChangedRows.join(',') === '9,17,32,34,39,57' && [9, 17, 32, 34, 39, 57].every(i => ref.readUInt32LE(imgS.offset + i * 40 + 16) === 0 && ref.readUInt32LE(imgS.offset + i * 40 + 20) !== 0), imgChangedRows.join(','));
   }
 
   console.log('\n=== pure-JS ChaCha20-Poly1305 path (Electron has no native cipher) ===');

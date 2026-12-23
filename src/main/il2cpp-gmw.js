@@ -1187,9 +1187,12 @@ function convertGmw2(unwrapped, lib) {
     const buf = Buffer.allocUnsafe(gps.length * 16);
     gps.forEach((g, i) => {
       const w = i * 16;
-      const c = g.containerIndex >= 0 && g.containerIndex < gcs.length ? gcs[g.containerIndex] : null;
-      const owner = c ? c.ownerIndex : 0xffffffff;
-      buf.writeInt32LE(s32(owner), w);
+      /* Stock v31: genericParameters[].ownerIndex is the index of the owning
+         generic *container* (genericContainers[]), not the type/method index
+         that container stores in its own ownerIndex. GMW2 carries the
+         container index in the parameter row; emit that. */
+      const owner = g.containerIndex >= 0 && g.containerIndex < gcs.length ? g.containerIndex : -1;
+      buf.writeInt32LE(owner, w);
       buf.writeUInt32LE(g.nameIndex, w + 4);
       buf.writeInt16LE(g.constraintsStart, w + 8);
       buf.writeInt16LE(g.constraintsCount, w + 10);
@@ -1240,6 +1243,7 @@ function convertGmw2(unwrapped, lib) {
   let enumCount = 0;
   let enumValueFields = 0;
   let enumValueTypeDiffers = 0;
+  let zeroedExportedRanges = 0;
   {
     const buf = Buffer.allocUnsafe(typeDefs.length * 88);
     typeDefs.forEach((t, i) => {
@@ -1302,9 +1306,15 @@ function convertGmw2(unwrapped, lib) {
       buf.writeInt32LE(s32(T.d7.readUInt32LE(o + 4)), w + 4);
       buf.writeInt32LE(T.d7.readUInt16LE(o + 8), w + 8);
       buf.writeInt32LE(T.d7.readUInt16LE(o + 10), w + 12);
-      buf.writeInt32LE(T.d7.readUInt16LE(o + 12), w + 16);
-      const ec = T.d7.readUInt16LE(o + 14);
-      buf.writeInt32LE(ec === 0xffff ? 0 : ec, w + 20);
+      /* exportedTypeStart/Count index exportedTypeDefinitions, which GMW2 does
+         not carry (absent from stock output). Leaving the counts pointing at an
+         empty table crashes tools that enumerate exported types (Cpp2IL does),
+         so zero both fields and account for every zeroed row. */
+      const exStart = T.d7.readUInt16LE(o + 12);
+      const exCount = T.d7.readUInt16LE(o + 14);
+      if ((exStart !== 0 && exStart !== 0xffff) || (exCount !== 0 && exCount !== 0xffff)) zeroedExportedRanges++;
+      buf.writeInt32LE(0, w + 16);
+      buf.writeInt32LE(0, w + 20);
       buf.writeUInt32LE(T.d7.readUInt32LE(o + 16), w + 24);
       buf.writeUInt32LE(T.d7.readUInt32LE(o + 24), w + 28);
       buf.writeInt32LE(T.d7.readUInt32LE(o + 28), w + 32);
@@ -1429,6 +1439,7 @@ function convertGmw2(unwrapped, lib) {
         enumValueFieldTypeIndexDiffers: enumValueTypeDiffers,
         attributeConstructorTokens: attr.stats.constructors,
         attributeNamedArgTypeIndexes: attr.stats.namedArgTypeRewrites,
+        imageExportedTypeRangesZeroed: zeroedExportedRanges,
       },
       attributes: attr.stats,
       dropped,
