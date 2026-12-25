@@ -764,7 +764,66 @@ const GMW2_PROFILE_V2 = {
   emptyDescriptors: [29, 50, 62],
 };
 
-const GMW2_PROFILES = [GMW2_PROFILE, GMW2_PROFILE_V2];
+const GMW2_PROFILE_V3 = {
+  id: 'gilla-gmw2-v3',
+  label: 'Gilla GMW2 metadata layer v3 (xorshift64 + S-box table cipher, 100 descriptor rows)',
+  headerSize: 0x4b0,
+  descriptors: 100,
+  descriptorCount: 100,
+  descriptorLayout: 'off-count-size',
+  headerSeed: 0x0f8aa1019c32bf88n,
+  sboxVa: 0x19670eb,
+  raw: {
+    1: -0xf50, 10: -0x1a94, 14: -0x113c, 18: 0xe54, 19: -0x1ef8,
+    20: 0x19d4, 27: -0x1e70, 29: -0xbf4, 30: -0x1e04, 37: -0xc3c,
+    41: -0x1f1c, 46: -0x1858, 53: 0x15a4, 58: -0x1e5c, 64: 0x1544,
+    68: 0x1f6c, 72: -0x904, 76: 0xbb8, 84: -0x514, 91: -0x9d4,
+    95: -0x1b14, 98: -0x1040,
+  },
+  encrypted: {
+    8: { bias: -0x8fc, seed: 0x6f6aa9b483ecb013n },
+    13: { bias: -0x16b0, seed: 0xaa8d2fa20ff05184n },
+    24: { bias: -0x1648, seed: 0xfae5d0428192b024n },
+    34: { bias: 0x554, seed: 0x2feb668a864449c3n },
+    63: { bias: -0x9c4, seed: 0x19de213972c5ab99n },
+    85: { bias: -0x1f48, seed: 0x4bef3fe859eb8c1cn },
+    89: { bias: 0x1064, seed: 0xfe1abdd6d513209dn },
+  },
+  tables: {
+    1: { role: 'referencedAssemblies', gmwStride: 4, stockStride: 4 },
+    8: { role: 'stringLiteralData', gmwStride: 1, stockStride: 1 },
+    10: { role: 'nestedTypes', gmwStride: 4, stockStride: 4 },
+    13: { role: 'fields', gmwStride: 10, stockStride: 12 },
+    14: { role: 'events', gmwStride: 22, stockStride: 24 },
+    18: { role: 'interfaceOffsets', gmwStride: 6, stockStride: 8 },
+    19: { role: 'unresolvedVirtualCallParameterTypes', gmwStride: 2, stockStride: 4, note: 'narrowed u16 type indices widened to stock u32 rows' },
+    20: { role: 'genericContainers', gmwStride: 9, stockStride: 16 },
+    24: { role: 'methods', gmwStride: 30, stockStride: 36 },
+    27: { role: 'images', gmwStride: 36, stockStride: 40 },
+    29: { role: 'genericParameterConstraints', gmwStride: 2, stockStride: 4 },
+    30: { role: 'parameterDefaultValues', gmwStride: 10, stockStride: 12 },
+    34: { role: 'string', gmwStride: 1, stockStride: 1 },
+    37: { role: 'genericParameters', gmwStride: 14, stockStride: 16 },
+    41: { role: 'parameters', gmwStride: 10, stockStride: 12 },
+    46: { role: 'attributeData', gmwStride: 1, stockStride: 1, note: 'blobs translated to stock v29+ attribute layout' },
+    53: { role: 'fieldRefs', gmwStride: 6, stockStride: 8, note: 'narrowed {u16 typeIndex, u32 fieldIndex} widened to stock v31 8-byte rows' },
+    58: { role: 'unresolvedVirtualCallParameterRanges', gmwStride: 8, stockStride: 8 },
+    63: { role: 'properties', gmwStride: 20, stockStride: 20 },
+    64: { role: 'fieldMarshaledSizes', gmwStride: 10, stockStride: 12 },
+    68: { role: 'attributeDataRange', gmwStride: 8, stockStride: 8, note: 'ctor tokens rewritten from 0x60000000|(idx<<1)|1 to int32 method index' },
+    72: { role: 'fieldDefaultValues', gmwStride: 10, stockStride: 12 },
+    76: { role: 'typeDefinitions', gmwStride: 66, stockStride: 88 },
+    84: { role: 'exportedTypeDefinitions', gmwStride: 4, stockStride: 4 },
+    85: { role: 'assemblies', gmwStride: 68, stockStride: 64 },
+    89: { role: 'stringLiteral', gmwStride: 4, stockStride: 8, note: 'u32 offsets into stringLiteralData -> stock {length, dataIndex}' },
+    91: { role: 'interfaces', gmwStride: 2, stockStride: 4 },
+    95: { role: 'fieldAndParameterDefaultValueData', gmwStride: 1, stockStride: 1 },
+    98: { role: 'vtableMethods', gmwStride: 4, stockStride: 4 },
+  },
+  emptyDescriptors: [39, 44, 52],
+};
+
+const GMW2_PROFILES = [GMW2_PROFILE, GMW2_PROFILE_V2, GMW2_PROFILE_V3];
 
 const ELF_CACHE = new WeakMap();
 function elfFor(lib) {
@@ -813,7 +872,9 @@ function gmw2Decrypt(data, seed, sbox) {
 
 function readDescriptors(header, profile) {
   const desc = [];
-  const order = profile.descriptorLayout === 'size-off-count' ? ['size', 'off', 'count'] : ['count', 'off', 'size'];
+  const order = profile.descriptorLayout === 'size-off-count' ? ['size', 'off', 'count']
+    : profile.descriptorLayout === 'off-count-size' ? ['off', 'count', 'size']
+      : ['count', 'off', 'size'];
   for (let i = 0; i < profile.descriptors; i++) {
     const d = { index: i };
     for (let k = 0; k < 3; k++) d[order[k]] = header.readUInt32LE(i * 12 + k * 4);
@@ -828,37 +889,128 @@ function biasOf(profile, i) {
   return null;
 }
 
-function evaluateGmw2Profile(unwrapped, lib, profile) {
-  if (!Buffer.isBuffer(unwrapped) || unwrapped.length <= profile.headerSize) {
-    return { ok: false, problems: ['buffer is too short for the ' + profile.id + ' GMW2 header (' + profile.headerSize + ' B)'], header: null, sbox: null, desc: [], profile };
+const SEED_POOL_CACHE = new WeakMap();
+function gmw2SeedPool(lib) {
+  const hit = SEED_POOL_CACHE.get(lib);
+  if (hit) return hit;
+  let words;
+  if (((lib.byteOffset || 0) & 3) === 0 && (lib.length & 3) === 0) {
+    words = new Uint32Array(lib.buffer, lib.byteOffset, lib.length >>> 2);
+  } else {
+    const copy = Buffer.from(lib.subarray(0, lib.length & ~3));
+    words = new Uint32Array(copy.buffer, copy.byteOffset, copy.length >>> 2);
+  }
+  const out = [];
+  const seen = new Set();
+  const n = words.length;
+  for (let i = 0; i < n; i++) {
+    const w0 = words[i];
+    if (((w0 & 0xff800000) >>> 0) !== 0xd2800000) continue; // MOVZ 64-bit
+    if (((w0 >>> 21) & 3) !== 0) continue;
+    const rd = w0 & 0x1f;
+    const parts = [(w0 >>> 5) & 0xffff, 0, 0, 0];
+    let got = 1;
+    const limit = Math.min(i + 11, n);
+    for (let j = i + 1; j < limit && got < 4; j++) {
+      const w = words[j];
+      if (((w & 0xff800000) >>> 0) !== 0xf2800000) continue; // MOVK 64-bit
+      if ((w & 0x1f) !== rd) continue;
+      const hw = (w >>> 21) & 3;
+      if (hw === 0) continue;
+      parts[hw] = (w >>> 5) & 0xffff;
+      got++;
+    }
+    if (got !== 4) continue;
+    const lo = (parts[0] | (parts[1] << 16)) >>> 0;
+    const hi = (parts[2] | (parts[3] << 16)) >>> 0;
+    const key = hi.toString(16) + ':' + lo.toString(16);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push((BigInt(hi) << 32n) | BigInt(lo));
+  }
+  SEED_POOL_CACHE.set(lib, out);
+  return out;
+}
+
+const PERM_CACHE = new WeakMap();
+function gmw2PermutationWindows(lib) {
+  if (PERM_CACHE.has(lib)) return PERM_CACHE.get(lib);
+  const out = [];
+  let info;
+  try { info = elfFor(lib); } catch (e) { PERM_CACHE.set(lib, out); return out; }
+  const ro = (info.sections || []).find(s => s && s.name === '.rodata');
+  if (ro && ro.size >= 0x100) out.push(...findPermWindows(lib, ro));
+  PERM_CACHE.set(lib, out);
+  return out;
+}
+
+function evaluateGmw2Profile(unwrapped, lib, profile, opts) {
+  const ov = opts || {};
+  const eff = { ...profile, ...(ov.headerSeed !== undefined ? { headerSeed: ov.headerSeed } : {}),
+    ...(ov.sboxVa !== undefined ? { sboxVa: ov.sboxVa } : {}),
+    ...(ov.descriptorLayout ? { descriptorLayout: ov.descriptorLayout } : {}) };
+  if (!Buffer.isBuffer(unwrapped) || unwrapped.length <= eff.headerSize) {
+    return { ok: false, problems: ['buffer is too short for the ' + eff.id + ' GMW2 header (' + eff.headerSize + ' B)'], header: null, sbox: null, desc: [], profile: eff };
   }
   let sbox;
-  try { sbox = readGmw2Sbox(lib, profile); }
-  catch (e) { return { ok: false, problems: [e.message], header: null, sbox: null, desc: [], profile }; }
-  const header = gmw2Decrypt(unwrapped.subarray(0, profile.headerSize), profile.headerSeed, sbox);
-  const desc = readDescriptors(header, profile);
+  try { sbox = ov.sbox || readGmw2Sbox(lib, eff); }
+  catch (e) { return { ok: false, problems: [e.message], header: null, sbox: null, desc: [], profile: eff }; }
+  const header = gmw2Decrypt(unwrapped.subarray(0, eff.headerSize), eff.headerSeed, sbox);
+  const desc = readDescriptors(header, eff);
   const problems = [];
-  for (const i of profile.emptyDescriptors) {
+  for (const i of eff.emptyDescriptors) {
     if (desc[i].count !== 0 || desc[i].size !== 0) {
       problems.push('descriptor ' + i + ' should be empty but is ' + desc[i].count + '/' + desc[i].size + ' B');
     }
   }
-  const mapped = new Set([...Object.keys(profile.raw), ...Object.keys(profile.encrypted)].map(Number));
+  const mapped = new Set([...Object.keys(eff.raw), ...Object.keys(eff.encrypted)].map(Number));
   for (const i of mapped) {
     const d = desc[i];
-    const t = profile.tables[i];
+    const t = eff.tables[i];
     if (!t) { problems.push('descriptor ' + i + ' has no profile role'); continue; }
     if (t.gmwStride > 1 && d.size !== d.count * t.gmwStride) {
       problems.push('descriptor ' + i + ' (' + t.role + '): ' + d.count + ' rows x ' + t.gmwStride + ' B != ' + d.size + ' B');
     }
-    const phys = (d.off + biasOf(profile, i)) >>> 0;
-    if (phys < profile.headerSize || phys + d.size > unwrapped.length) {
+    const phys = (d.off + biasOf(eff, i)) >>> 0;
+    if (phys < eff.headerSize || phys + d.size > unwrapped.length) {
       problems.push('descriptor ' + i + ' (' + t.role + '): physical range 0x' + phys.toString(16) + '..0x' + (phys + d.size).toString(16) + ' is outside ' + unwrapped.length + ' B');
     }
   }
-  const declared = Object.keys(profile.tables).length;
+  const declared = Object.keys(eff.tables).length;
   if (mapped.size !== declared) problems.push('internal: profile maps ' + mapped.size + ' tables, expected ' + declared);
-  return { ok: problems.length === 0, problems, header, sbox, desc, profile };
+  return { ok: problems.length === 0, problems, header, sbox, desc, profile: eff };
+}
+
+/* Auto-discovery fallback for a build whose S-box VA and/or header seed moved:
+   scan libil2cpp.so .rodata for 256-byte permutation windows, pool every 64-bit
+   MOVZ/MOVK constant from the image, and try each profile shape against every
+   (S-box, seed) pair. The pinned profiles are always tried first. */
+function discoverGmw2Profile(unwrapped, lib) {
+  const windows = gmw2PermutationWindows(lib);
+  if (!windows.length) return null;
+  let seeds;
+  try { seeds = [null, ...gmw2SeedPool(lib)]; }
+  catch (e) { seeds = [null]; }
+  const layouts = ['count-off-size', 'size-off-count', 'off-count-size'];
+  for (const profile of GMW2_PROFILES) {
+    for (const w of windows) {
+      let sbox;
+      try {
+        const off = elfFor(lib).vaddrToOff(w.va);
+        if (!(off >= 0) || off + 256 > lib.length) continue;
+        sbox = Buffer.from(lib.subarray(off, off + 256));
+      } catch (e) { continue; }
+      for (const seed of seeds) {
+        for (const layout of layouts) {
+          const opts = { sbox, sboxVa: w.va, descriptorLayout: layout };
+          if (seed !== null) opts.headerSeed = seed;
+          const r = evaluateGmw2Profile(unwrapped, lib, profile, opts);
+          if (r.ok) return r;
+        }
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -885,6 +1037,8 @@ function detectGmw2(unwrapped, lib) {
       header: null, sbox: null, desc: [], profile: null,
     };
   }
+  const discovered = discoverGmw2Profile(unwrapped, lib);
+  if (discovered) return discovered;
   return { ok: false, problems: failures, header: null, sbox: null, desc: [], profile: null };
 }
 
@@ -1538,6 +1692,15 @@ function convertGmw2(unwrapped, lib) {
     }
     out.fieldRefs = buf;
   }
+  if (R.referencedAssemblies) out.referencedAssemblies = Buffer.from(R.referencedAssemblies);
+  if (R.exportedTypeDefinitions) out.exportedTypeDefinitions = Buffer.from(R.exportedTypeDefinitions);
+  if (R.unresolvedVirtualCallParameterTypes) {
+    const n = C.unresolvedVirtualCallParameterTypes;
+    const buf = Buffer.allocUnsafe(n * 4);
+    for (let i = 0; i < n; i++) buf.writeInt32LE(R.unresolvedVirtualCallParameterTypes.readUInt16LE(i * 2), i * 4);
+    out.unresolvedVirtualCallParameterTypes = buf;
+  }
+  if (R.unresolvedVirtualCallParameterRanges) out.unresolvedVirtualCallParameterRanges = Buffer.from(R.unresolvedVirtualCallParameterRanges);
   let enumBase = -1;
   for (const t of typeDefs) {
     if (heapStr(t.nameIndex) === 'Enum' && heapStr(t.namespaceIndex) === 'System') { enumBase = t.byvalTypeIndex; break; }
@@ -1669,6 +1832,8 @@ function convertGmw2(unwrapped, lib) {
     ['genericParameterConstraints', 4], ['nestedTypes', 4], ['interfaces', 4],
     ['vtableMethods', 4], ['interfaceOffsets', 8], ['typeDefinitions', 88],
     ['images', 40], ['assemblies', 64], ['fieldRefs', 8],
+    ['referencedAssemblies', 4], ['unresolvedVirtualCallParameterTypes', 4],
+    ['unresolvedVirtualCallParameterRanges', 8], ['exportedTypeDefinitions', 4],
   ]) counts[key] = out[key] ? (out[key].length / stride) | 0 : 0;
   counts.fieldDefaultValues = fieldDefaults.length;
   counts.parameterDefaultValues = paramDefaults.length;
@@ -1678,6 +1843,7 @@ function convertGmw2(unwrapped, lib) {
   counts.string = heap.length;
   counts.stringLiteralData = R.stringLiteralData.length;
   counts.attributeData = attr.data.length;
+  counts.fieldAndParameterDefaultValueData = R.fieldAndParameterDefaultValueData ? R.fieldAndParameterDefaultValueData.length : 0;
 
   let validation = null;
   try {

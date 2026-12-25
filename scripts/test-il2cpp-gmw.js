@@ -18,14 +18,17 @@ const gmw = require('../src/main/il2cpp-gmw');
 const { validateMetadata, repairMetadata } = require('../src/main/il2cpp-metadata');
 const { extractIl2CppPayloads } = require('../src/main/il2cpp-extract');
 
+const V3_APK = 'C:\\Users\\rayan\\Downloads\\gilla dump\\Gilla.apk';
 const APK_CANDIDATES = [
   'C:\\Users\\rayan\\Downloads\\Gilla.apk',
   'C:\\Users\\rayan\\Downloads\\gilla dump\\gilla-latest.apk',
+  V3_APK,
 ];
 const APK = APK_CANDIDATES.find(p => fs.existsSync(p)) || APK_CANDIDATES[0];
-const NEW_APK = APK_CANDIDATES[1];
+const NEW_APK = fs.existsSync(APK_CANDIDATES[1]) ? APK_CANDIDATES[1] : APK;
 const CACHE = 'C:\\Users\\rayan\\AppData\\Local\\Temp\\opencode\\gilla-apk-payloads';
 const NEW_CACHE = 'C:\\Users\\rayan\\AppData\\Local\\Temp\\opencode\\gilla2-payloads';
+const V3_CACHE = 'C:\\Users\\rayan\\AppData\\Local\\Temp\\opencode\\gilla3-payloads';
 const REF = 'C:\\Users\\rayan\\AppData\\Local\\Temp\\opencode\\gilla-stock-v31.dat';
 
 let fails = 0;
@@ -58,9 +61,23 @@ function newPayloads() {
     meta: path.join(NEW_CACHE, 'assets/bin/Data/Managed/Metadata/global-metadata.dat'),
   };
   if (fs.existsSync(cached.lib) && fs.existsSync(cached.libGmw) && fs.existsSync(cached.meta)) return cached;
-  if (!fs.existsSync(NEW_APK)) return null;
+  if (!fs.existsSync(APK_CANDIDATES[1])) return null;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'semenu-gmw-payloads-new-'));
-  const found = extractIl2CppPayloads(NEW_APK, dir);
+  const found = extractIl2CppPayloads(APK_CANDIDATES[1], dir);
+  if (!found.libPath || !found.gmwPath || !found.metaPath) return null;
+  return { lib: found.libPath, libGmw: found.gmwPath, meta: found.metaPath, tmp: dir };
+}
+
+function v3Payloads() {
+  const cached = {
+    lib: path.join(V3_CACHE, 'lib/arm64-v8a/libil2cpp.so'),
+    libGmw: path.join(V3_CACHE, 'lib/arm64-v8a/libgmw.so'),
+    meta: path.join(V3_CACHE, 'assets/bin/Data/Managed/Metadata/global-metadata.dat'),
+  };
+  if (fs.existsSync(cached.lib) && fs.existsSync(cached.libGmw) && fs.existsSync(cached.meta)) return cached;
+  if (!fs.existsSync(V3_APK)) return null;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'semenu-gmw-payloads-v3-'));
+  const found = extractIl2CppPayloads(V3_APK, dir);
   if (!found.libPath || !found.gmwPath || !found.metaPath) return null;
   return { lib: found.libPath, libGmw: found.gmwPath, meta: found.metaPath, tmp: dir };
 }
@@ -218,7 +235,7 @@ function main() {
   console.log('\n=== new Gilla build (gilla-latest.apk, GMW2 v2 profile) ===');
   const np = newPayloads();
   if (!np) {
-    check('new build payloads available', false, 'no cached new payloads and no gilla-latest.apk');
+    console.log('  skipped - gilla-latest.apk / gilla2-payloads not on disk; v2 profile not exercised here');
   } else {
     const nMeta = fs.readFileSync(np.meta);
     const nLib = fs.readFileSync(np.lib);
@@ -311,6 +328,89 @@ function main() {
   }
   if (np && np.tmp) { try { fs.rmSync(np.tmp, { recursive: true, force: true }); } catch (e) { /* noop */ } }
 
+  console.log('\n=== newest Gilla build (Gilla.apk, GMW2 v3 profile) ===');
+  const vp = v3Payloads();
+  if (!vp) {
+    check('v3 build payloads available', false, 'no cached v3 payloads and no Gilla dump/Gilla.apk');
+  } else {
+    const vMeta = fs.readFileSync(vp.meta);
+    const vLib = fs.readFileSync(vp.lib);
+    const vLibGmw = fs.readFileSync(vp.libGmw);
+    check('GMW1 magic detected (v3)', gmw.isGmw1Wrapper(vMeta), vMeta.subarray(0, 4).toString('latin1'));
+    const vres = gmw.recoverGmwMetadata({ meta: vMeta, lib: vLib, libGmw: vLibGmw, apkPath: V3_APK });
+    const vr = vres.report;
+    const vw = vr.wrapper;
+    const vl2 = vr.layer2;
+    check('VM key discovered from v3 libgmw.so (slot 0xd40)', vw.kvm === 'ecfefc35df6dd307fe340f063c7d6db58a31d502083d4cd039689abacea2644f' && vw.kvmSteps === 578, vw.kvm && vw.kvm.slice(0, 16));
+    check('VM op counts match (v3)', JSON.stringify(vw.kvmOps) === JSON.stringify({ reads: 225, xors: 224, sub0: 32, sub1: 32, rots: 32, stores: 32 }), JSON.stringify(vw.kvmOps));
+    check('VM layout discovered from v3 .rodata', !!vw.kvmLayout && vw.kvmLayout.keyTableVa === 0xd40 && vw.kvmLayout.opMapVa === 0x1dc4 && vw.kvmLayout.programVa === 0x12bc && vw.kvmLayout.sub0Va === 0x1bc4 && vw.kvmLayout.sub1Va === 0x1cc4, JSON.stringify(vw.kvmLayout));
+    check('16 wrapper chunks, 16,127,724 plain bytes (v3)', vw.chunks === 16 && vw.plainBytes === 16127724, `${vw.chunks}/${vw.plainBytes}`);
+    check('cert v2 sha256 bound (v3)', vw.certScheme === 'v2' && vw.certSha256 === '87e810c6e92c3f285d3782cad3c64589afbcddb132576a70c62c43fbf60a6158');
+    check('v3 profile gilla-gmw2-v3 proven from its S-box/header', !!vl2 && vl2.profile.id === 'gilla-gmw2-v3' && vl2.descriptorRows === 100 && vl2.headerBytes === 0x4b0 && vl2.headerSeed === '0xf8aa1019c32bf88' && vl2.descriptorFields === 'off-count-size' && vl2.sbox.va === '0x19670eb', vl2 && `${vl2.profile.id}/${vl2.descriptorRows}/${vl2.headerSeed}/${vl2.descriptorFields}/${vl2.sbox.va}`);
+    check('recovered bytes length 18,205,076 (v3)', vres.data.length === 18205076 && vr.outputSize === 18205076, vres.data.length);
+    check('metadata magic is stock 0xFAB11BAF (v3)', vres.data.readUInt32LE(0) === 0xfab11baf, '0x' + vres.data.readUInt32LE(0).toString(16));
+    check('top-level profile gilla-gmw1+gmw2, 2 layers (v3)', vr.profile.id === 'gilla-gmw1+gmw2' && vr.layers.length === 2, vr.layers.map(x => x.id).join('+'));
+    check('29 tables emitted including 4 new sections (v3)', vl2.tables.filter(t => t.emitted).length === 29 && vl2.tables.every(t => !t.emitted || !t.role || vl2.counts[t.role] !== undefined), vl2.tables.filter(t => t.emitted).length);
+    check('v3 counts: types/methods/fields/properties/params', vl2.counts.typeDefinitions === 18924 && vl2.counts.methods === 135390 && vl2.counts.fields === 91808 && vl2.counts.properties === 24423 && vl2.counts.parameters === 159151, `${vl2.counts.typeDefinitions}/${vl2.counts.methods}/${vl2.counts.fields}/${vl2.counts.properties}/${vl2.counts.parameters}`);
+    check('v3 counts: extras nested/exported/refs/unresolved/fieldRefs', vl2.counts.nestedTypes === 6511 && vl2.counts.exportedTypeDefinitions === 2882 && vl2.counts.referencedAssemblies === 649 && vl2.counts.unresolvedVirtualCallParameterTypes === 17168 && vl2.counts.unresolvedVirtualCallParameterRanges === 5941 && vl2.counts.fieldRefs === 1145, `${vl2.counts.nestedTypes}/${vl2.counts.exportedTypeDefinitions}/${vl2.counts.referencedAssemblies}/${vl2.counts.unresolvedVirtualCallParameterTypes}/${vl2.counts.unresolvedVirtualCallParameterRanges}/${vl2.counts.fieldRefs}`);
+    check('v3 counts: generic params/containers/constraints/vtable', vl2.counts.genericParameters === 5435 && vl2.counts.genericContainers === 3823 && vl2.counts.genericParameterConstraints === 3918 && vl2.counts.vtableMethods === 185754 && vl2.counts.interfaceOffsets === 16588, `${vl2.counts.genericParameters}/${vl2.counts.genericContainers}/${vl2.counts.genericParameterConstraints}/${vl2.counts.vtableMethods}/${vl2.counts.interfaceOffsets}`);
+    check('v3 counts: blob sections', vl2.counts.string === 2662632 && vl2.counts.stringLiteralData === 974657 && vl2.counts.stringLiteral === 39476 && vl2.counts.attributeData === 1223150 && vl2.counts.attributeDataRange === 49304, `${vl2.counts.string}/${vl2.counts.stringLiteralData}/${vl2.counts.stringLiteral}/${vl2.counts.attributeData}/${vl2.counts.attributeDataRange}`);
+    check('v3 generic containers recovered = 1,138', vl2.rewrites.genericContainersRecovered === 1138);
+    check('v3 2092 enums rewritten to System.Enum base', vl2.rewrites.enumParentIndex === 2092 && vl2.rewrites.enumBaseTypeIndex === 30686, `${vl2.rewrites.enumParentIndex}/${vl2.rewrites.enumBaseTypeIndex}`);
+    check('v3 66,673 attr ctor tokens + 854 named-arg rewrites', vl2.rewrites.attributeConstructorTokens === 66673 && vl2.rewrites.attributeNamedArgTypeIndexes === 854, `${vl2.rewrites.attributeConstructorTokens}/${vl2.rewrites.attributeNamedArgTypeIndexes}`);
+    check('v3 attribute blobs 49,303 / data 1,223,150 B', vl2.attributes.rangeRows === 49304 && vl2.attributes.blobs === 49303 && vl2.attributes.dataBytes === 1223150, `${vl2.attributes.blobs}/${vl2.attributes.dataBytes}`);
+    check('v3 enum width note derived (EventKeywords 8 B)', /only 30837 \(EventKeywords\) is 8 bytes/.test(vl2.attributes.enumWidthNote), vl2.attributes.enumWidthNote);
+    check('v3 68 unmapped rows reported as dropped', vl2.dropped.length === 68, vl2.dropped.length);
+    check('v3 2 absent tables listed (windows runtime only)', vl2.absent.length === 2 && vl2.absent.includes('windowsRuntimeTypeNames') && vl2.absent.includes('windowsRuntimeStrings'), vl2.absent.join(','));
+    check('v3 rebuilt metadata validates (1 warning)', vl2.validation.ok === true && vl2.validation.issues.length === 1 && vl2.validation.issues[0].code === 'typedef-empty-range');
+    check('v3 6 bogus image exported-type ranges zeroed', vl2.rewrites.imageExportedTypeRangesZeroed === 6, vl2.rewrites.imageExportedTypeRangesZeroed);
+
+    const vhdr = require('../src/main/il2cpp-metadata').readHeader(vres.data);
+    const vsec = name => vhdr.sections.find(s => s.name === name);
+    const vGpS = vsec('genericParameters'), vGcS = vsec('genericContainers');
+    const vGpCount = vGpS.size / 16, vGcCount = vGcS.size / 16;
+    let vInvalidOwner = 0;
+    for (let i = 0; i < vGpCount; i++) {
+      const v = vres.data.readInt32LE(vGpS.offset + i * 16);
+      if (v < 0 || v >= vGcCount) vInvalidOwner++;
+    }
+    const vClaimed = new Uint8Array(vGpCount);
+    let vRangeMismatch = 0, vRangeOob = 0;
+    for (let ci = 0; ci < vGcCount; ci++) {
+      const o = vGcS.offset + ci * 16;
+      const argc = vres.data.readInt32LE(o + 4);
+      const start = vres.data.readInt32LE(o + 12);
+      for (let k = 0; k < argc; k++) {
+        const pi = start + k;
+        if (pi < 0 || pi >= vGpCount) { vRangeOob++; continue; }
+        vClaimed[pi] = 1;
+        if (vres.data.readInt32LE(vGpS.offset + pi * 16) !== ci) vRangeMismatch++;
+      }
+    }
+    let vUnclaimed = 0;
+    for (let i = 0; i < vGpCount; i++) if (!vClaimed[i]) vUnclaimed++;
+    check('v3 all 5,435 generic parameters own a valid container', vGpCount === 5435 && vInvalidOwner === 0 && vRangeMismatch === 0 && vRangeOob === 0 && vUnclaimed === 0, `${vGpCount} rows, invalid=${vInvalidOwner}, mismatch=${vRangeMismatch}, oob=${vRangeOob}, unclaimed=${vUnclaimed}`);
+
+    const vv = validateMetadata(vres.data);
+    check('validateMetadata ok before repair (v3)', vv.ok === true && vv.version === 31 && vv.issues.length === 1, `v${vv.version} issues=${vv.issues.length}`);
+    const vrep = repairMetadata(vres.data);
+    check('v3 repair writes 2,092 enum element types, no fieldRefs detach', vrep.repairs.length === 1 && vrep.repairs[0].code === 'element-type-derived' && vrep.repairs[0].types === 2092 && !vrep.repairs.some(r => r.code === 'fieldrefs-detached') && vrep.report.ok === true && vrep.uncertain.length === 0, vrep.repairs.map(r => r.code + ':' + (r.types || r.entries || '')).join(','));
+    const vFr = require('../src/main/il2cpp-metadata').readHeader(vrep.data).sections.find(s => s.name === 'fieldRefs');
+    check('v3 fieldRefs table survives repair intact (1,145 rows)', vFr.size === 9160 && vrep.data.subarray(vFr.offset, vFr.offset + vFr.size).equals(vres.data.subarray(vFr.offset, vFr.offset + vFr.size)), `${vFr.size} B`);
+
+    function vreject(label, mutate) {
+      const bad = mutate();
+      let msg = '';
+      try { gmw.recoverGmwMetadata({ meta: bad.meta || vMeta, lib: bad.lib || vLib, libGmw: bad.libGmw || vLibGmw, apkPath: V3_APK }); }
+      catch (e) { msg = e.message; }
+      check(label, !!msg, msg.slice(0, 90));
+    }
+    vreject('v3: wrong S-box byte is rejected', () => { const b = Buffer.from(vLib); b[0x19670eb] ^= 0x01; return { lib: b }; });
+    vreject('v3: corrupted VM key-table slot is rejected', () => { const b = Buffer.from(vLibGmw); b[0xd40] ^= 0x01; return { libGmw: b }; });
+    vreject('v3: corrupted VM op map is rejected', () => { const b = Buffer.from(vLibGmw); b[0x1dc4] ^= 0xff; return { libGmw: b }; });
+    vreject('v3: truncated metadata is rejected', () => ({ meta: vMeta.subarray(0, vMeta.length - 16) }));
+  }
+  if (vp && vp.tmp) { try { fs.rmSync(vp.tmp, { recursive: true, force: true }); } catch (e) { /* noop */ } }
   if (p.tmp) { try { fs.rmSync(p.tmp, { recursive: true, force: true }); } catch (e) { /* noop */ } }
   summary();
 }

@@ -3,7 +3,7 @@
 A compact liquid-glass utility console for Windows. Animated glass background,
 five workspaces, real measurements.
 
-![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.11-a78bfa)
+![stack](https://img.shields.io/badge/Electron-33-8b7cf6) ![platform](https://img.shields.io/badge/Windows-11-9ba3af) ![version](https://img.shields.io/badge/version-1.0.12-a78bfa)
 
 ---
 
@@ -36,8 +36,8 @@ npm run dist       # build the installer and portable executable
 
 Pre-built binaries live in `dist/`:
 
-- `semenu-v1.0.11-Setup.exe` - NSIS installer
-- `semenu-v1.0.11.exe` - single-file portable build
+- `semenu-v1.0.12-Setup.exe` - NSIS installer
+- `semenu-v1.0.12.exe` - single-file portable build
 
 ## Background animations
 
@@ -90,19 +90,25 @@ For Unity games built with IL2CPP. Point it at an APK, or at an extracted
   halt opcode with zero invalid encodings. Every chunk tag and the final tag
   must authenticate before anything is written. The inner GMW2 layer is a
   descriptor table store encrypted with a xorshift64 stream and an S-box read
-  from the matching libil2cpp.so. Two header layouts are proven against the
-  file before use: 66 descriptors `{count, off, size}` in the older build and
-  116 descriptors `{size, off, count}` in the newer Unity 6000.5 build. A build
-  only proceeds when its descriptor field order, strides, physical ranges and
-  empty rows all agree. Tables are mapped to stock v31 sections (the newer
-  build also carries a populated `fieldRefs` table), enum parent/element types
-  and attribute blobs are translated (the attribute blob slice uses the
-  descriptor count, not its padded byte size), and rows that match no stock
-  section are listed as dropped rather than guessed. `report.md` records the
-  VM steps, K_vm, discovered VM layout, cert hash, GMW2 profile, header seed,
-  S-box VA, table count and every rewrite. Electron ships no native
-  ChaCha20-Poly1305 cipher, so the AEAD has a pure-JS RFC 8439 implementation
-  that Node's native cipher cross-checks.
+  from the matching libil2cpp.so. Three header layouts are proven against the
+  file before use: 66 descriptors `{count, off, size}` in the older build, 116
+  descriptors `{size, off, count}` in the v2 build, and 100 descriptors
+  `{off, count, size}` in the newest Gilla build (7 encrypted tables, 22 raw).
+  A build only proceeds when its descriptor field order, strides, physical
+  ranges and empty rows all agree. Tables are mapped to stock v31 sections
+  (the v2 build adds `fieldRefs`; the newest build adds `fieldRefs` plus
+  `referencedAssemblies`, `exportedTypeDefinitions`,
+  `unresolvedVirtualCallParameterTypes` and
+  `unresolvedVirtualCallParameterRanges`), enum parent/element types and
+  attribute blobs are translated (the attribute blob slice uses the descriptor
+  count, not its padded byte size), and rows that match no stock section are
+  listed as dropped rather than guessed. When a build's S-box VA or header seed
+  moves, the detector also scans libil2cpp.so `.rodata` permutation windows and
+  the image's MOVZ/MOVK 64-bit constant pool before giving up. `report.md`
+  records the VM steps, K_vm, discovered VM layout, cert hash, GMW2 profile,
+  header seed, S-box VA, table count and every rewrite. Electron ships no
+  native ChaCha20-Poly1305 cipher, so the AEAD has a pure-JS RFC 8439
+  implementation that Node's native cipher cross-checks.
 - **Repair** - container defects are corrected and logged: `genericContainerIndex`
   restored to its stock slot, `elementTypeIndex` derived per enum from its own
   `value__`, `fieldRefs` retargeted from type-definition indices or resolved
